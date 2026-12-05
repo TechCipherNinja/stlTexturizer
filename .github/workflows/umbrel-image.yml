@@ -18,7 +18,9 @@ jobs:
 
       - name: Read app version
         id: ver
-        run: echo "version=$(grep -oP "APP_VERSION = '\K[^']+" js/version.js)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "version=$(grep -oP "APP_VERSION = '\K[^']+" js/version.js)" >> "$GITHUB_OUTPUT"
+          echo "owner=$(echo '${{ github.repository_owner }}' | tr 'A-Z' 'a-z')" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -36,5 +38,5 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/bumpmesh:${{ steps.ver.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/bumpmesh:latest
+            ghcr.io/${{ steps.ver.outputs.owner }}/bumpmesh:${{ steps.ver.outputs.version }}
+            ghcr.io/${{ steps.ver.outputs.owner }}/bumpmesh:latest
