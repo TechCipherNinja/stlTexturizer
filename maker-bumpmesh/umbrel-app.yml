@@ -1,0 +1,33 @@
+manifestVersion: 1
+id: maker-bumpmesh
+name: BumpMesh
+tagline: Add 3D-printable surface textures to STL, OBJ, 3MF and STEP models
+icon: https://raw.githubusercontent.com/YOUR_GITHUB_USER/stlTexturizer/umbrel/maker-bumpmesh/icon.svg
+category: files
+version: "1.5.2"
+port: 8742
+description: >-
+  BumpMesh applies displacement textures (knurling, weaves, wood grain, carbon twill,
+  tire treads and 100 more) to your 3D models and exports a printable STL or 3MF.
+
+
+  Load an STL, OBJ, 3MF or STEP file, pick a texture, tune scale, depth and projection,
+  mask the faces you want, and export. All processing runs in your browser; this app
+  only serves the page, and every library is bundled, so it works with no internet access.
+
+
+  Self-hosted build of the open-source stlTexturizer project (AGPL-3.0).
+developer: Stefan Hermann (stlTexturizer)
+website: https://github.com/CNCKitchen/stlTexturizer
+submitter: YOUR_GITHUB_USER
+submission: https://github.com/YOUR_GITHUB_USER/stlTexturizer
+repo: https://github.com/YOUR_GITHUB_USER/stlTexturizer
+support: https://github.com/YOUR_GITHUB_USER/stlTexturizer/issues
+gallery:
+  - https://raw.githubusercontent.com/YOUR_GITHUB_USER/stlTexturizer/umbrel/maker-bumpmesh/screenshot-1.jpg
+releaseNotes: >-
+  Self-hosted Umbrel build of BumpMesh 1.5.2 with all libraries bundled for offline use.
+dependencies: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""

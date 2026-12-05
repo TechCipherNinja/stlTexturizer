@@ -1,0 +1,15 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      # Format: <app-id>_<docker-service-name>_1
+      APP_HOST: maker-bumpmesh_web_1
+      APP_PORT: 80
+
+  web:
+    # Built and pushed by .github/workflows/umbrel-image.yml (linux/amd64 + linux/arm64).
+    # After a new build, update the tag (and ideally pin the @sha256 digest) and bump
+    # "version" in umbrel-app.yml so Umbrel offers the update.
+    image: ghcr.io/YOUR_GITHUB_USER/bumpmesh:1.5.2
+    restart: on-failure
