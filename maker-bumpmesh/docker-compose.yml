@@ -11,5 +11,5 @@ services:
     # Built and pushed by .github/workflows/umbrel-image.yml (linux/amd64 + linux/arm64).
     # After a new build, update the tag (and ideally pin the @sha256 digest) and bump
     # "version" in umbrel-app.yml so Umbrel offers the update.
-    image: ghcr.io/YOUR_GITHUB_USER/bumpmesh:1.5.2
+    image: ghcr.io/techcipherninja/bumpmesh:1.5.2
     restart: on-failure

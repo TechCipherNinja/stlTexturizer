@@ -2,7 +2,7 @@ manifestVersion: 1
 id: maker-bumpmesh
 name: BumpMesh
 tagline: Add 3D-printable surface textures to STL, OBJ, 3MF and STEP models
-icon: https://raw.githubusercontent.com/YOUR_GITHUB_USER/stlTexturizer/umbrel/maker-bumpmesh/icon.svg
+icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/umbrel/maker-bumpmesh/icon.svg
 category: files
 version: "1.5.2"
 port: 8742
@@ -19,12 +19,12 @@ description: >-
   Self-hosted build of the open-source stlTexturizer project (AGPL-3.0).
 developer: Stefan Hermann (stlTexturizer)
 website: https://github.com/CNCKitchen/stlTexturizer
-submitter: YOUR_GITHUB_USER
-submission: https://github.com/YOUR_GITHUB_USER/stlTexturizer
-repo: https://github.com/YOUR_GITHUB_USER/stlTexturizer
-support: https://github.com/YOUR_GITHUB_USER/stlTexturizer/issues
+submitter: TechCipherNinja
+submission: https://github.com/TechCipherNinja/stlTexturizer
+repo: https://github.com/TechCipherNinja/stlTexturizer
+support: https://github.com/TechCipherNinja/stlTexturizer/issues
 gallery:
-  - https://raw.githubusercontent.com/YOUR_GITHUB_USER/stlTexturizer/umbrel/maker-bumpmesh/screenshot-1.jpg
+  - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/umbrel/maker-bumpmesh/screenshot-1.jpg
 releaseNotes: >-
   Self-hosted Umbrel build of BumpMesh 1.5.2 with all libraries bundled for offline use.
 dependencies: []
