@@ -1,0 +1,26 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      # <app-id>_<service>_1 : the bridge's built-in web dashboard
+      APP_HOST: maker-kaspa-stratum_bridge_1
+      APP_PORT: 3030
+
+  bridge:
+    image: ghcr.io/techcipherninja/kaspa-stratum-bridge:v2.1.0
+    user: "1000:1000"
+    restart: on-failure
+    stop_grace_period: 30s
+    ports:
+      # Stratum listeners, reachable from miners on your LAN
+      - "5555:5555"   # CPU / GPU / small miners
+      - "5556:5556"   # small ASICs
+      - "5557:5557"   # large ASICs
+    volumes:
+      - ${APP_DATA_DIR}/data:/data
+    environment:
+      # Container of the Rusty Kaspad app from the Umbrel App Store
+      KASPAD_HOST: rusty-kaspad_kaspad_1
+      KASPAD_GRPC_PORT: "16110"
+      RUST_LOG: "warn,kaspa_stratum_bridge=info"
