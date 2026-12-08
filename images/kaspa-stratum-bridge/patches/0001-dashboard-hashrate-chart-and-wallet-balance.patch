@@ -1,0 +1,691 @@
+diff --git a/bridge/src/main.rs b/bridge/src/main.rs
+index 167738c..7aaa692 100644
+--- a/bridge/src/main.rs
++++ b/bridge/src/main.rs
+@@ -288,6 +288,7 @@ async fn main() -> Result<(), anyhow::Error> {
+         KaspaApi::new(config.global.kaspad_address.clone(), config.global.coinbase_tag_suffix.clone(), shutdown_rx.clone())
+             .await
+             .map_err(|e| anyhow::anyhow!("Failed to create Kaspa API client: {}", e))?;
++    prom::set_balance_api(Arc::clone(&kaspa_api));
+ 
+     if !config.global.web_dashboard_port.is_empty() {
+         let web_dashboard_port = config.global.web_dashboard_port.clone();
+diff --git a/bridge/src/prom.rs b/bridge/src/prom.rs
+index 5e330d6..e2d9f0b 100644
+--- a/bridge/src/prom.rs
++++ b/bridge/src/prom.rs
+@@ -428,6 +428,17 @@ async fn handle_http_request(
+         return Ok(());
+     }
+ 
++    if request.starts_with("GET /api/balance") {
++        let (status, json) = balance_json(path).await;
++        send_json(stream, status, json).await?;
++        return Ok(());
++    }
++
++    if request.starts_with("GET /api/hashrate_history") {
++        send_json(stream, "200 OK", hashrate_history_json(path)).await?;
++        return Ok(());
++    }
++
+     if request.starts_with("GET /api/status") {
+         let kaspad_version = crate::kaspaapi::NODE_STATUS.lock().server_version.clone().unwrap_or_else(|| "-".to_string());
+         let status_cfg = get_web_status_config();
+@@ -565,6 +576,7 @@ pub async fn start_web_server_all(port: &str) -> Result<(), Box<dyn std::error::
+     use tokio::net::TcpListener;
+ 
+     init_metrics();
++    start_hashrate_sampler();
+ 
+     let addr_str = bind_addr_from_port(port);
+     let addr: SocketAddr = addr_str.parse()?;
+@@ -1748,3 +1760,268 @@ min_share_diff: 8192
+         assert!(saved.contains("instances:"));
+     }
+ }
++
++// ---------------------------------------------------------------------------
++// Dashboard additions: wallet balance lookup (`/api/balance`) and a recorded
++// hashrate history for the dashboard chart (`/api/hashrate_history`).
++// ---------------------------------------------------------------------------
++
++static BALANCE_API: OnceLock<std::sync::Arc<crate::kaspaapi::KaspaApi>> = OnceLock::new();
++
++/// Give the web dashboard access to the node so `/api/balance` can look up addresses.
++pub fn set_balance_api(api: std::sync::Arc<crate::kaspaapi::KaspaApi>) {
++    let _ = BALANCE_API.set(api);
++}
++
++/// How often the total hashrate is sampled.
++const HASHRATE_SAMPLE_SECS: u64 = 60;
++/// Samples kept: 7 days at one sample per minute.
++const HASHRATE_HISTORY_MAX: usize = 7 * 24 * 60;
++/// Most points returned to the chart for any time range.
++const HASHRATE_CHART_MAX_POINTS: u64 = 360;
++/// Save the history to disk every this many samples.
++const HASHRATE_SAVE_EVERY: u32 = 5;
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct HashrateSample {
++    /// Unix time in seconds
++    t: u64,
++    /// Total hashrate of all workers, in H/s
++    total: f64,
++    /// Hashrate per wallet, in H/s
++    #[serde(default)]
++    wallets: Vec<(String, f64)>,
++}
++
++static HASHRATE_HISTORY: OnceLock<parking_lot::Mutex<VecDeque<HashrateSample>>> = OnceLock::new();
++static HASHRATE_SAMPLER_STARTED: OnceLock<()> = OnceLock::new();
++
++fn hashrate_history() -> &'static parking_lot::Mutex<VecDeque<HashrateSample>> {
++    HASHRATE_HISTORY.get_or_init(|| parking_lot::Mutex::new(VecDeque::new()))
++}
++
++fn unix_now_secs() -> u64 {
++    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
++}
++
++/// The history file sits next to the config file.
++fn hashrate_history_path() -> PathBuf {
++    let cfg = get_web_config_path();
++    match cfg.parent() {
++        Some(dir) if !dir.as_os_str().is_empty() => dir.join("hashrate_history.json"),
++        _ => PathBuf::from("hashrate_history.json"),
++    }
++}
++
++async fn load_hashrate_history() {
++    let path = hashrate_history_path();
++    let bytes = match tokio::fs::read(&path).await {
++        Ok(b) => b,
++        Err(_) => return,
++    };
++    match serde_json::from_slice::<Vec<HashrateSample>>(&bytes) {
++        Ok(samples) => {
++            let mut hist = hashrate_history().lock();
++            hist.clear();
++            let skip = samples.len().saturating_sub(HASHRATE_HISTORY_MAX);
++            hist.extend(samples.into_iter().skip(skip));
++            tracing::info!("Loaded {} hashrate history samples from {}", hist.len(), path.display());
++        }
++        Err(e) => tracing::warn!("Ignoring unreadable hashrate history {}: {}", path.display(), e),
++    }
++}
++
++async fn save_hashrate_history() {
++    let snapshot: Vec<HashrateSample> = hashrate_history().lock().iter().cloned().collect();
++    let json = match serde_json::to_vec(&snapshot) {
++        Ok(j) => j,
++        Err(_) => return,
++    };
++    let path = hashrate_history_path();
++    let tmp = path.with_extension("json.tmp");
++    if let Err(e) = tokio::fs::write(&tmp, &json).await {
++        tracing::warn!("Could not save hashrate history to {}: {}", tmp.display(), e);
++        return;
++    }
++    if let Err(e) = tokio::fs::rename(&tmp, &path).await {
++        tracing::warn!("Could not save hashrate history to {}: {}", path.display(), e);
++    }
++}
++
++/// Start recording total and per-wallet hashrate once a minute (only once per process).
++fn start_hashrate_sampler() {
++    if HASHRATE_SAMPLER_STARTED.set(()).is_err() {
++        return;
++    }
++    tokio::spawn(async move {
++        load_hashrate_history().await;
++        let mut ticker = tokio::time::interval(Duration::from_secs(HASHRATE_SAMPLE_SECS));
++        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++        let mut since_save: u32 = 0;
++        loop {
++            ticker.tick().await;
++            let stats = get_stats_json_all().await;
++            let mut total = 0.0_f64;
++            let mut wallets: Vec<(String, f64)> = Vec::new();
++            for w in &stats.workers {
++                let hs = w.hashrate * 1e9;
++                if !hs.is_finite() || hs <= 0.0 {
++                    continue;
++                }
++                total += hs;
++                if let Some(entry) = wallets.iter_mut().find(|(addr, _)| *addr == w.wallet) {
++                    entry.1 += hs;
++                } else {
++                    wallets.push((w.wallet.clone(), hs));
++                }
++            }
++            {
++                let mut hist = hashrate_history().lock();
++                hist.push_back(HashrateSample { t: unix_now_secs(), total, wallets });
++                while hist.len() > HASHRATE_HISTORY_MAX {
++                    hist.pop_front();
++                }
++            }
++            since_save = since_save.saturating_add(1);
++            if since_save >= HASHRATE_SAVE_EVERY {
++                since_save = 0;
++                save_hashrate_history().await;
++            }
++        }
++    });
++}
++
++/// Decode a URL query value (`%3A` -> `:`, `+` -> space).
++fn percent_decode(s: &str) -> String {
++    let bytes = s.as_bytes();
++    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
++    let mut i = 0usize;
++    while i < bytes.len() {
++        let b = bytes[i];
++        if b == b'%'
++            && let Some(hex) = bytes.get(i + 1..i + 3)
++            && let Ok(hex_str) = std::str::from_utf8(hex)
++            && let Ok(v) = u8::from_str_radix(hex_str, 16)
++        {
++            out.push(v);
++            i += 3;
++            continue;
++        }
++        out.push(if b == b'+' { b' ' } else { b });
++        i += 1;
++    }
++    String::from_utf8_lossy(&out).into_owned()
++}
++
++fn query_param(path: &str, name: &str) -> Option<String> {
++    let query = path.split_once('?')?.1;
++    for pair in query.split('&') {
++        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
++        if key == name {
++            return Some(percent_decode(value));
++        }
++    }
++    None
++}
++
++/// `/api/hashrate_history?hours=24&wallet=kaspa:...`
++/// Returns `{"intervalSecs":..,"hours":..,"wallet":..,"points":[[unix_secs, hashrate_hs], ...]}`.
++fn hashrate_history_json(path: &str) -> String {
++    let hours = query_param(path, "hours").and_then(|h| h.trim().parse::<u64>().ok()).unwrap_or(24).clamp(1, 168);
++    let wallet = query_param(path, "wallet").map(|w| w.trim().to_string()).unwrap_or_default();
++    let range_secs = hours.saturating_mul(3600);
++    let since = unix_now_secs().saturating_sub(range_secs);
++
++    let raw: Vec<(u64, f64)> = {
++        let hist = hashrate_history().lock();
++        hist.iter()
++            .filter(|s| s.t >= since)
++            .map(|s| {
++                let hs = if wallet.is_empty() {
++                    s.total
++                } else {
++                    s.wallets.iter().filter(|(addr, _)| addr.contains(wallet.as_str())).map(|(_, h)| *h).sum()
++                };
++                (s.t, hs)
++            })
++            .collect()
++    };
++
++    // Average into time buckets so the chart never gets more than HASHRATE_CHART_MAX_POINTS points.
++    let bucket_secs = (range_secs / HASHRATE_CHART_MAX_POINTS).max(HASHRATE_SAMPLE_SECS);
++    let mut points: Vec<(u64, f64)> = Vec::new();
++    let mut current: Option<u64> = None;
++    let mut sum = 0.0_f64;
++    let mut count = 0_u32;
++    for (t, hs) in raw {
++        let bucket = t / bucket_secs;
++        if current != Some(bucket) {
++            if let Some(cb) = current
++                && count > 0
++            {
++                points.push((cb.saturating_mul(bucket_secs), sum / f64::from(count)));
++            }
++            current = Some(bucket);
++            sum = 0.0;
++            count = 0;
++        }
++        sum += hs;
++        count = count.saturating_add(1);
++    }
++    if let Some(cb) = current
++        && count > 0
++    {
++        points.push((cb.saturating_mul(bucket_secs), sum / f64::from(count)));
++    }
++
++    serde_json::json!({
++        "intervalSecs": bucket_secs,
++        "hours": hours,
++        "wallet": wallet,
++        "points": points,
++    })
++    .to_string()
++}
++
++/// `/api/balance?address=kaspa:...` - full balance of an address, from the node's UTXO index.
++async fn balance_json(path: &str) -> (&'static str, String) {
++    let address = query_param(path, "address").map(|a| a.trim().to_string()).unwrap_or_default();
++    if address.is_empty() {
++        return ("400 Bad Request", serde_json::json!({ "error": "Enter a full kaspa: address" }).to_string());
++    }
++    let Some(api) = BALANCE_API.get() else {
++        return ("503 Service Unavailable", serde_json::json!({ "error": "Not connected to the Kaspa node yet" }).to_string());
++    };
++    match api.get_balances_by_addresses(std::slice::from_ref(&address)).await {
++        Ok(balances) => {
++            let sompi = balances.iter().fold(0_u64, |acc, (_, b)| acc.saturating_add(*b));
++            let body = serde_json::json!({
++                "address": address,
++                "balanceSompi": sompi,
++                "balanceKas": format!("{}.{:08}", sompi / 100_000_000, sompi % 100_000_000),
++                "checkedAt": unix_now_secs(),
++            });
++            ("200 OK", body.to_string())
++        }
++        Err(e) => {
++            let msg = format!("{:#}", e);
++            let status = if msg.contains("parse") { "400 Bad Request" } else { "502 Bad Gateway" };
++            let friendly = if msg.contains("parse") { "That isn't a valid Kaspa address".to_string() } else { msg };
++            (status, serde_json::json!({ "error": friendly }).to_string())
++        }
++    }
++}
++
++async fn send_json(
++    stream: tokio::net::TcpStream,
++    status: &str,
++    json: String,
++) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
++    let response = format!(
++        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{}",
++        status,
++        json.len(),
++        json
++    );
++    send_response(stream, response).await
++}
+diff --git a/bridge/static/index.html b/bridge/static/index.html
+index 716593d..814df9d 100644
+--- a/bridge/static/index.html
++++ b/bridge/static/index.html
+@@ -163,6 +163,45 @@
+       </div>
+     </div>
+ 
++    <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8">
++        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
++          <div>
++            <h3 class="text-lg font-semibold kaspa-primary">Hashrate</h3>
++            <div id="hashrateScope" class="text-xs text-gray-400">All workers</div>
++          </div>
++          <div class="flex items-center gap-2 flex-wrap">
++            <button type="button" data-hashrate-range="1" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">1H</button>
++            <button type="button" data-hashrate-range="6" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">6H</button>
++            <button type="button" data-hashrate-range="24" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">24H</button>
++            <button type="button" data-hashrate-range="168" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">7D</button>
++            <button type="button" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary flex items-center gap-2" data-collapsible-toggle="hashrate" aria-expanded="true">
++              <svg class="h-4 w-4 transition-transform" data-collapsible-icon="hashrate" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 10.94l3.71-3.71a.75.75 0 1 1 1.06 1.06l-4.24 4.24a.75.75 0 0 1-1.06 0L5.21 8.29a.75.75 0 0 1 .02-1.08z" clip-rule="evenodd"/></svg>
++              <span data-collapsible-label="hashrate" class="hidden sm:inline">Collapse</span>
++            </button>
++          </div>
++        </div>
++        <div data-collapsible-body="hashrate">
++          <div class="grid grid-cols-3 gap-3 mb-4 text-sm">
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2">
++              <div class="text-xs text-gray-400">Current</div>
++              <div id="hashrateNow" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2">
++              <div class="text-xs text-gray-400">Average</div>
++              <div id="hashrateAvg" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2">
++              <div class="text-xs text-gray-400">Peak</div>
++              <div id="hashratePeak" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++          </div>
++          <div class="relative">
++            <div id="hashrateChart" class="w-full" style="min-height:240px"></div>
++            <div id="hashrateTooltip" class="hidden absolute pointer-events-none bg-surface-1 border border-card rounded-lg px-3 py-1.5 text-xs whitespace-nowrap"></div>
++          </div>
++        </div>
++      </div>
++
+     <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8 xl:col-span-12">
+         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
+           <h3 class="text-lg font-semibold kaspa-primary">Recent Blocks</h3>
+@@ -287,6 +326,7 @@
+   </div>
+ 
+   <script src="static/js/dashboard.js"></script>
++  <script src="static/js/hashrate-chart.js"></script>
+ 
+   <div id="toast" class="hidden fixed right-4 top-4 z-50 bg-surface-1 border border-card px-4 py-2 rounded-lg text-sm text-white"></div>
+ </body>
+diff --git a/bridge/static/js/dashboard.js b/bridge/static/js/dashboard.js
+index 1f29c31..fe114e5 100644
+--- a/bridge/static/js/dashboard.js
++++ b/bridge/static/js/dashboard.js
+@@ -638,6 +638,77 @@ function getWalletFilterFromStorage() {
+   }
+ }
+ 
++// ---- Wallet balance (full on-chain balance from the Kaspa node) ----
++const BALANCE_REFRESH_MS = 30000;
++const walletBalanceState = { address: '', data: null, error: '', fetchedAt: 0, inflight: false };
++
++function isFullKaspaAddress(value) {
++  return /^kaspa[a-z]*:[a-z0-9]{60,}$/.test(String(value || '').trim().toLowerCase());
++}
++
++function formatKasString(kas) {
++  // kas is an exact decimal string like "12345.67800000"
++  const [intPart, fracPart = ''] = String(kas).split('.');
++  const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
++  let frac = fracPart.replace(/0+$/, '');
++  if (frac.length < 2) frac = frac.padEnd(2, '0');
++  return `${grouped}.${frac}`;
++}
++
++function walletBalanceHtml(address) {
++  if (!isFullKaspaAddress(address)) {
++    return `<div class="text-xs text-gray-400">Balance</div>
++      <div class="text-sm text-gray-400">Search a full <span class="text-white">kaspa:</span> address to see its balance.</div>`;
++  }
++  const st = walletBalanceState;
++  if (st.address === address && st.data) {
++    const checked = new Date((Number(st.data.checkedAt) || 0) * 1000).toLocaleTimeString();
++    return `<div class="text-xs text-gray-400">Balance</div>
++      <div class="text-2xl font-semibold text-white tabular-nums break-all">${formatKasString(st.data.balanceKas)} <span class="text-base kaspa-primary">KAS</span></div>
++      <div class="text-xs text-gray-500">From your Kaspa node · checked ${escapeHtmlAttr(checked)}</div>`;
++  }
++  if (st.address === address && st.error) {
++    return `<div class="text-xs text-gray-400">Balance</div>
++      <div class="text-sm text-red-400">${escapeHtmlAttr(st.error)}</div>`;
++  }
++  return `<div class="text-xs text-gray-400">Balance</div>
++    <div class="text-sm text-gray-400">Checking balance…</div>`;
++}
++
++function paintWalletBalance(address) {
++  const el = document.getElementById('walletBalance');
++  if (el) el.innerHTML = walletBalanceHtml(address);
++}
++
++async function ensureWalletBalance(address, force = false) {
++  if (!isFullKaspaAddress(address)) return;
++  const st = walletBalanceState;
++  const fresh = st.address === address && (Date.now() - st.fetchedAt) < BALANCE_REFRESH_MS;
++  if (st.inflight || (fresh && !force)) return;
++  if (st.address !== address) {
++    st.address = address; st.data = null; st.error = ''; st.fetchedAt = 0;
++  }
++  st.inflight = true;
++  try {
++    const res = await fetch(`api/balance?address=${encodeURIComponent(address)}`, { cache: 'no-store' });
++    let body = null;
++    try { body = await res.json(); } catch { body = null; }
++    if (st.address !== address) return; // search changed while waiting
++    if (res.ok && body && body.balanceKas != null) {
++      st.data = body; st.error = '';
++    } else {
++      st.error = (body && body.error) ? body.error : `Balance lookup failed (HTTP ${res.status})`;
++      if (res.status === 404) st.error = 'This bridge version has no balance lookup';
++    }
++  } catch (e) {
++    if (st.address === address) st.error = 'Could not reach the bridge to check the balance';
++  } finally {
++    st.fetchedAt = Date.now();
++    st.inflight = false;
++    if (getWalletFilter() === address) paintWalletBalance(address);
++  }
++}
++
+ function renderWalletSummary(stats, filter) {
+   const el = document.getElementById('walletSummary');
+   if (!el) return;
+@@ -661,6 +732,7 @@ function renderWalletSummary(stats, filter) {
+ 
+   el.classList.remove('hidden');
+   el.innerHTML = `
++    <div id="walletBalance" class="mb-3 bg-surface-1 border border-card rounded-lg px-3 py-2">${walletBalanceHtml(f)}</div>
+     <div class="flex items-start justify-between gap-4">
+       <div class="min-w-0">
+         <div class="text-xs text-gray-400">Wallet</div>
+@@ -689,6 +761,7 @@ function renderWalletSummary(stats, filter) {
+       </div>
+     </div>
+   `;
++  ensureWalletBalance(f);
+ }
+ 
+ const COLLAPSE_KEY = 'ks_bridge_collapsed_sections_v1';
+@@ -1303,6 +1376,7 @@ document.getElementById('refreshBtn').addEventListener('click', refresh);
+     const v = normalizeWalletFilter(input?.value);
+     setWalletFilter(v);
+     refresh();
++    ensureWalletBalance(v, true);
+   };
+ 
+   const doClear = () => {
+diff --git a/bridge/static/js/hashrate-chart.js b/bridge/static/js/hashrate-chart.js
+new file mode 100644
+index 0000000..2f93215
+--- /dev/null
++++ b/bridge/static/js/hashrate-chart.js
+@@ -0,0 +1,210 @@
++// Hashrate chart: total (or wallet-filtered) hashrate recorded by the bridge
++// once a minute. Data comes from /api/hashrate_history.
++(function initHashrateChart() {
++  const RANGE_KEY = 'ks_bridge_hashrate_range_v1';
++  const FETCH_EVERY_MS = 60000;
++  const RANGES = { '1': '1H', '6': '6H', '24': '24H', '168': '7D' };
++
++  const chartEl = document.getElementById('hashrateChart');
++  const tipEl = document.getElementById('hashrateTooltip');
++  const rangeBtns = Array.from(document.querySelectorAll('[data-hashrate-range]'));
++  if (!chartEl) return;
++
++  let hours = '24';
++  try {
++    const saved = localStorage.getItem(RANGE_KEY);
++    if (saved && RANGES[saved]) hours = saved;
++  } catch { /* ignore */ }
++
++  let points = [];
++  let lastKey = '';
++  let lastFetch = 0;
++  let inflight = false;
++  let layout = null;
++
++  const fmtHs = (hs) => (typeof formatHashrateHs === 'function' ? formatHashrateHs(hs) : `${hs.toFixed(0)} H/s`);
++  const currentWallet = () => (typeof getWalletFilter === 'function' ? getWalletFilter() : '');
++
++  function setStat(id, text) {
++    const el = document.getElementById(id);
++    if (el) el.textContent = text;
++  }
++
++  function paintRangeButtons() {
++    for (const btn of rangeBtns) {
++      const active = btn.getAttribute('data-hashrate-range') === hours;
++      btn.classList.toggle('bg-kaspa-primary', active);
++      btn.classList.toggle('bg-surface-1', !active);
++    }
++  }
++
++  function timeLabel(tSec) {
++    const d = new Date(tSec * 1000);
++    const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
++    return hours === '168' ? `${d.toLocaleDateString([], { weekday: 'short' })} ${hm}` : hm;
++  }
++
++  function niceMax(v) {
++    if (!(v > 0)) return 1;
++    const exp = Math.pow(10, Math.floor(Math.log10(v)));
++    for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) {
++      if (m * exp >= v) return m * exp;
++    }
++    return 10 * exp;
++  }
++
++  function render() {
++    const width = chartEl.clientWidth;
++    if (!width) return; // collapsed / hidden
++    const height = 240;
++    const pad = { l: 78, r: 12, t: 12, b: 28 };
++    const innerW = Math.max(10, width - pad.l - pad.r);
++    const innerH = height - pad.t - pad.b;
++
++    const values = points.map(p => p[1]);
++    const nonZero = values.filter(v => v > 0);
++    const wallet = currentWallet();
++
++    setStat('hashrateNow', points.length ? fmtHs(values[values.length - 1]) : '-');
++    setStat('hashrateAvg', nonZero.length ? fmtHs(values.reduce((a, b) => a + b, 0) / values.length) : '-');
++    setStat('hashratePeak', nonZero.length ? fmtHs(Math.max(...values)) : '-');
++    setStat('hashrateScope', wallet ? 'Filtered by wallet search' : 'All workers');
++
++    if (points.length < 2) {
++      layout = null;
++      chartEl.innerHTML = `<div class="flex items-center justify-center text-sm text-gray-400" style="height:${height}px">
++        Collecting data. The bridge records hashrate once a minute, so the chart fills in over the next few minutes.</div>`;
++      return;
++    }
++    if (!nonZero.length) {
++      layout = null;
++      chartEl.innerHTML = `<div class="flex items-center justify-center text-sm text-gray-400 text-center px-4" style="height:${height}px">
++        ${wallet ? 'No hashrate recorded for this wallet in this time range.' : 'No hashrate recorded in this time range.'}</div>`;
++      return;
++    }
++
++    const t0 = points[0][0];
++    const t1 = Math.max(points[points.length - 1][0], t0 + 1);
++    const yMax = niceMax(Math.max(...values) * 1.05);
++    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * innerW;
++    const y = (v) => pad.t + innerH - (v / yMax) * innerH;
++
++    const linePts = points.map(p => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`);
++    const line = `M${linePts.join(' L')}`;
++    const area = `${line} L${x(t1).toFixed(1)},${y(0).toFixed(1)} L${x(t0).toFixed(1)},${y(0).toFixed(1)} Z`;
++
++    let grid = '';
++    for (let i = 0; i <= 4; i++) {
++      const v = (yMax / 4) * i;
++      const yy = y(v).toFixed(1);
++      grid += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yy}" y2="${yy}" stroke="#1f2937" stroke-width="1"/>`;
++      grid += `<text x="${pad.l - 8}" y="${yy}" text-anchor="end" dominant-baseline="middle" fill="#9ca3af" font-size="11">${i === 0 ? '0' : fmtHs(v)}</text>`;
++    }
++    const ticks = Math.max(2, Math.min(6, Math.floor(innerW / 110)));
++    for (let i = 0; i <= ticks; i++) {
++      const t = t0 + ((t1 - t0) / ticks) * i;
++      const anchor = i === 0 ? 'start' : (i === ticks ? 'end' : 'middle');
++      grid += `<text x="${x(t).toFixed(1)}" y="${height - 8}" text-anchor="${anchor}" fill="#9ca3af" font-size="11">${timeLabel(t)}</text>`;
++    }
++
++    chartEl.innerHTML = `
++      <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="display:block">
++        <defs>
++          <linearGradient id="hashrateFill" x1="0" y1="0" x2="0" y2="1">
++            <stop offset="0%" stop-color="#70c7ba" stop-opacity="0.35"/>
++            <stop offset="100%" stop-color="#70c7ba" stop-opacity="0.02"/>
++          </linearGradient>
++        </defs>
++        ${grid}
++        <path d="${area}" fill="url(#hashrateFill)"/>
++        <path d="${line}" fill="none" stroke="#70c7ba" stroke-width="2" stroke-linejoin="round"/>
++        <line id="hashrateCursor" x1="0" x2="0" y1="${pad.t}" y2="${pad.t + innerH}" stroke="#49eacb" stroke-width="1" visibility="hidden"/>
++        <circle id="hashrateDot" r="4" fill="#49eacb" visibility="hidden"/>
++      </svg>`;
++    layout = { x, y, pad, innerW, t0, t1, width };
++  }
++
++  function onMove(evt) {
++    if (!layout || points.length < 2 || !tipEl) return;
++    const rect = chartEl.getBoundingClientRect();
++    const px = evt.clientX - rect.left;
++    if (px < layout.pad.l || px > layout.width - layout.pad.r) { onLeave(); return; }
++    const t = layout.t0 + ((px - layout.pad.l) / layout.innerW) * (layout.t1 - layout.t0);
++    let best = points[0];
++    for (const p of points) if (Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
++    const cx = layout.x(best[0]);
++    const cy = layout.y(best[1]);
++    const cursor = document.getElementById('hashrateCursor');
++    const dot = document.getElementById('hashrateDot');
++    if (cursor) { cursor.setAttribute('x1', cx); cursor.setAttribute('x2', cx); cursor.setAttribute('visibility', 'visible'); }
++    if (dot) { dot.setAttribute('cx', cx); dot.setAttribute('cy', cy); dot.setAttribute('visibility', 'visible'); }
++    const d = new Date(best[0] * 1000);
++    tipEl.innerHTML = `<div class="font-semibold text-white tabular-nums">${fmtHs(best[1])}</div>
++      <div class="text-gray-400">${d.toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}</div>`;
++    tipEl.classList.remove('hidden');
++    const tipW = tipEl.offsetWidth;
++    const left = Math.min(Math.max(cx - tipW / 2, 0), rect.width - tipW);
++    tipEl.style.left = `${left}px`;
++    tipEl.style.top = `${Math.max(cy - 58, 0)}px`;
++  }
++
++  function onLeave() {
++    if (tipEl) tipEl.classList.add('hidden');
++    for (const id of ['hashrateCursor', 'hashrateDot']) {
++      const el = document.getElementById(id);
++      if (el) el.setAttribute('visibility', 'hidden');
++    }
++  }
++
++  async function load(force) {
++    const wallet = currentWallet();
++    const key = `${hours}|${wallet}`;
++    const due = Date.now() - lastFetch >= FETCH_EVERY_MS;
++    if (inflight || (!force && key === lastKey && !due)) return;
++    inflight = true;
++    try {
++      const params = new URLSearchParams({ hours });
++      if (wallet) params.set('wallet', wallet);
++      const res = await fetch(`api/hashrate_history?${params}`, { cache: 'no-store' });
++      if (!res.ok) throw new Error(`HTTP ${res.status}`);
++      const body = await res.json();
++      points = Array.isArray(body.points) ? body.points.filter(p => Array.isArray(p) && p.length === 2) : [];
++      lastKey = key;
++      lastFetch = Date.now();
++      render();
++    } catch (e) {
++      lastFetch = Date.now();
++      chartEl.innerHTML = `<div class="flex items-center justify-center text-sm text-gray-400" style="height:240px">Hashrate history unavailable (${String(e.message || e)}).</div>`;
++    } finally {
++      inflight = false;
++    }
++  }
++
++  for (const btn of rangeBtns) {
++    btn.addEventListener('click', () => {
++      hours = btn.getAttribute('data-hashrate-range');
++      try { localStorage.setItem(RANGE_KEY, hours); } catch { /* ignore */ }
++      paintRangeButtons();
++      load(true);
++    });
++  }
++
++  chartEl.addEventListener('mousemove', onMove);
++  chartEl.addEventListener('mouseleave', onLeave);
++  chartEl.addEventListener('touchstart', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  chartEl.addEventListener('touchmove', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  chartEl.addEventListener('touchend', onLeave);
++
++  let resizeTimer;
++  window.addEventListener('resize', () => {
++    clearTimeout(resizeTimer);
++    resizeTimer = setTimeout(render, 150);
++  });
++  const toggle = document.querySelector('[data-collapsible-toggle="hashrate"]');
++  if (toggle) toggle.addEventListener('click', () => setTimeout(render, 60));
++
++  // Poll cheaply: refetch every minute, or right away when the range or wallet search changes.
++  setInterval(() => { if (!document.hidden) load(false); }, 2000);
++  paintRangeButtons();
++  load(true);
++})();
