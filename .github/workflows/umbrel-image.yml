@@ -2,8 +2,14 @@ name: Build Umbrel image
 
 on:
   push:
-    branches: [umbrel]
+    branches: [main]
     tags: ["v*"]
+    # Don't rebuild BumpMesh for changes that only touch other store apps
+    paths-ignore:
+      - "maker-*/**"
+      - "images/**"
+      - ".github/workflows/kaspa-stratum-bridge.yml"
+      - "**/*.md"
   workflow_dispatch:
 
 permissions:
