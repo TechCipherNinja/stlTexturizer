@@ -42,6 +42,17 @@ Vardiff is on, so difficulty adjusts per miner from that starting point.
 The bridge holds off sending work until the node reports synced. Watch the
 app's logs or dashboard after a fresh node install.
 
+## Dashboard extras
+
+The image applies `patches/` on top of upstream rusty-kaspa:
+
+- **Hashrate chart:** total hashrate is sampled once a minute and kept for 7 days
+  (`hashrate_history.json` in the app's data folder, so it survives restarts).
+  Pick 1H / 6H / 24H / 7D. When a wallet search is active, the chart shows only
+  that wallet's workers. API: `/api/hashrate_history?hours=24&wallet=kaspa:...`
+- **Wallet balance:** searching a full `kaspa:` address shows its complete balance,
+  read from your Rusty Kaspad node's UTXO index. API: `/api/balance?address=kaspa:...`
+
 ## Config
 
 On first start the default config is copied to the app's data folder
@@ -59,6 +70,9 @@ and riskier build, and it's only worth it if other people mine to you.
 
 ## Updating
 
-When Umbrel updates Rusty Kaspad, run the workflow with the matching
-`rusty_kaspa_ref` tag, then bump `image:` in `docker-compose.yml` and `version:` in
-`umbrel-app.yml`.
+Versions live in `images/kaspa-stratum-bridge/version.env`:
+`RUSTY_KASPA_REF` (upstream tag, match Rusty Kaspad on Umbrel) and `IMAGE_TAG`
+(the tag pushed to GHCR). Bump them, and use the same tag for `image:` in
+`docker-compose.yml` and `version:` in `umbrel-app.yml`. If a new upstream tag
+changes the dashboard files, the patch may need refreshing. Pull requests build
+the image as a check without publishing it.

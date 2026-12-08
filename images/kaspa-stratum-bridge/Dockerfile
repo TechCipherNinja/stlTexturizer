@@ -1,5 +1,6 @@
 # Kaspa Stratum Bridge (official rusty-kaspa bridge) for umbrelOS
-# Builds the `stratum-bridge` binary from kaspanet/rusty-kaspa at a pinned tag.
+# Builds the `stratum-bridge` binary from kaspanet/rusty-kaspa at a pinned tag,
+# plus the patches in ./patches (dashboard hashrate chart and wallet balance).
 # Keep RUSTY_KASPA_REF in step with the Rusty Kaspad version on Umbrel.
 
 ARG RUSTY_KASPA_REF=v2.1.0
@@ -16,6 +17,10 @@ RUN apt-get update \
 WORKDIR /src
 RUN git clone --depth 1 --branch "${RUSTY_KASPA_REF}" \
       https://github.com/kaspanet/rusty-kaspa.git .
+
+# Local dashboard additions (hashrate chart, wallet balance lookup)
+COPY patches/ /patches/
+RUN for p in /patches/*.patch; do echo "Applying $p"; git apply "$p"; done
 
 RUN cargo build --release -p kaspa-stratum-bridge --bin stratum-bridge \
  && strip target/release/stratum-bridge
