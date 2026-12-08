@@ -1,0 +1,46 @@
+manifestVersion: 1
+id: maker-kaspa-stratum
+category: finance
+name: Kaspa Stratum Bridge
+version: "2.1.0"
+tagline: Solo-mine Kaspa to your own Rusty Kaspad node
+icon: https://getumbrel.github.io/umbrel-apps-gallery/rusty-kaspad/icon.svg
+description: >-
+  Kaspa Stratum Bridge lets Stratum miners (IceRiver and Bitmain KS-series ASICs,
+  GPU and CPU miners) mine directly against the Rusty Kaspad node already running
+  on your Umbrel. It is the official Stratum bridge from the rusty-kaspa project.
+
+
+  This is solo mining: every miner logs in with its own Kaspa address, and any block
+  it finds pays that address directly from the coinbase. The bridge never holds funds.
+
+
+  Point your miner at:
+
+  - stratum+tcp://<umbrel-ip>:5555 for CPU, GPU and small miners
+
+  - stratum+tcp://<umbrel-ip>:5556 for small ASICs
+
+  - stratum+tcp://<umbrel-ip>:5557 for large ASICs
+
+
+  Username: kaspa:YOUR_ADDRESS.WORKERNAME  (password: anything)
+
+
+  The bridge waits until your Kaspa node is fully synced before handing out work.
+  Open the app to see hashrate, shares and blocks per worker on the web dashboard.
+releaseNotes: >-
+  First release, built from rusty-kaspa v2.1.0 (the bridge is in beta upstream).
+developer: Kaspa developers
+website: https://kaspa.org
+dependencies:
+  - rusty-kaspad
+repo: https://github.com/kaspanet/rusty-kaspa/tree/master/bridge
+support: https://github.com/kaspanet/rusty-kaspa/issues
+port: 5580
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: TechCipherNinja
+submission: https://github.com/TechCipherNinja/stlTexturizer

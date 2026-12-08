@@ -1,0 +1,36 @@
+# Kaspa Stratum Bridge - default config for umbrelOS
+# Copied to the app's data folder on first start; edit it there or from the
+# web dashboard (saving from the dashboard removes these comments).
+# kaspad_address is rewritten at every start to point at the Rusty Kaspad app.
+
+kaspad_address: "rusty-kaspad_kaspad_1:16110"
+block_wait_time: 1000
+print_stats: true
+log_to_file: false
+health_check_port: ""
+web_dashboard_port: "0.0.0.0:3030"
+var_diff: true
+shares_per_min: 30
+var_diff_stats: false
+pow2_clamp: true
+extranonce_size: 2
+coinbase_tag_suffix: ""
+
+# One listener per miner class. Point each miner at the port that fits it;
+# vardiff then tunes difficulty per connection from this starting point.
+instances:
+  # 5555 - CPU / GPU / small miners
+  - stratum_port: ":5555"
+    min_share_diff: 4
+    prom_port: ":2114"
+    log_to_file: false
+  # 5556 - small ASICs (e.g. IceRiver KS0 / KS1 class)
+  - stratum_port: ":5556"
+    min_share_diff: 1024
+    prom_port: ":2115"
+    log_to_file: false
+  # 5557 - large ASICs (e.g. KS3 / KS5 class)
+  - stratum_port: ":5557"
+    min_share_diff: 8192
+    prom_port: ":2116"
+    log_to_file: false
