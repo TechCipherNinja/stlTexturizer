@@ -1,0 +1,139 @@
+name: Build kaspa-graph-inspector image
+
+on:
+  workflow_dispatch:
+    inputs:
+      kgi_ref:
+        description: "kaspa-graph-inspector commit to build (blank = images/kaspa-graph-inspector/version.env)"
+        required: false
+      image_tag:
+        description: "Image tag to push (blank = images/kaspa-graph-inspector/version.env)"
+        required: false
+  push:
+    branches: [main]
+    paths:
+      - "images/kaspa-graph-inspector/**"
+      - "maker-kaspa-graph-inspector/docker-compose.yml"
+      - ".github/workflows/kaspa-graph-inspector.yml"
+  # Pull requests compile the image as a check but never push it
+  pull_request:
+    paths:
+      - "images/kaspa-graph-inspector/**"
+      - "maker-kaspa-graph-inspector/docker-compose.yml"
+      - ".github/workflows/kaspa-graph-inspector.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  # Native runners for each arch: much faster than building under QEMU emulation
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare names and versions
+        run: |
+          source images/kaspa-graph-inspector/version.env
+          echo "REF=${{ inputs.kgi_ref || '' }}" | sed "s/=$/=${KGI_REF}/" >> "$GITHUB_ENV"
+          # GHCR image names must be lowercase
+          echo "IMAGE=$(echo "ghcr.io/${{ github.repository_owner }}/kaspa-graph-inspector" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+          p='${{ matrix.platform }}'
+          echo "PLATFORM_PAIR=${p//\//-}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: env.PUSH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build for testing
+        uses: docker/build-push-action@v6
+        with:
+          context: images/kaspa-graph-inspector
+          platforms: ${{ matrix.platform }}
+          build-args: KGI_REF=${{ env.REF }}
+          load: true
+          tags: kaspa-graph-inspector:test
+          cache-from: type=gha,scope=kgi-${{ env.PLATFORM_PAIR }}
+
+      - name: Smoke test with the Umbrel compose file and a Rusty Kaspad node
+        run: images/kaspa-graph-inspector/smoke-test.sh kaspa-graph-inspector:test
+
+      - name: Build (and push by digest unless this is a pull request)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: images/kaspa-graph-inspector
+          platforms: ${{ matrix.platform }}
+          build-args: KGI_REF=${{ env.REF }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
+          cache-from: type=gha,scope=kgi-${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=kgi-${{ env.PLATFORM_PAIR }}
+
+      - name: Export digest
+        if: env.PUSH == 'true'
+        run: |
+          mkdir -p /tmp/digests
+          digest='${{ steps.build.outputs.digest }}'
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        if: env.PUSH == 'true'
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare names and versions
+        run: |
+          source images/kaspa-graph-inspector/version.env
+          echo "TAG=${{ inputs.image_tag || '' }}" | sed "s/=$/=${IMAGE_TAG}/" >> "$GITHUB_ENV"
+          echo "IMAGE=$(echo "ghcr.io/${{ github.repository_owner }}/kaspa-graph-inspector" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch tags
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create \
+            -t "${IMAGE}:${TAG}" \
+            -t "${IMAGE}:latest" \
+            $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Show result
+        run: docker buildx imagetools inspect "${IMAGE}:${TAG}"

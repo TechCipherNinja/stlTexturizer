@@ -9,6 +9,7 @@ on:
       - "maker-*/**"
       - "images/**"
       - ".github/workflows/kaspa-stratum-bridge.yml"
+      - ".github/workflows/kaspa-graph-inspector.yml"
       - "**/*.md"
   workflow_dispatch:
 
