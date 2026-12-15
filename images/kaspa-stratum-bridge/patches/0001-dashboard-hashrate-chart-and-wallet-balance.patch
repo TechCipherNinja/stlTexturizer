@@ -11,16 +11,21 @@ index 167738c..7aaa692 100644
      if !config.global.web_dashboard_port.is_empty() {
          let web_dashboard_port = config.global.web_dashboard_port.clone();
 diff --git a/bridge/src/prom.rs b/bridge/src/prom.rs
-index 5e330d6..e2d9f0b 100644
+index 5e330d6..da13642 100644
 --- a/bridge/src/prom.rs
 +++ b/bridge/src/prom.rs
-@@ -428,6 +428,17 @@ async fn handle_http_request(
+@@ -428,6 +428,22 @@ async fn handle_http_request(
          return Ok(());
      }
  
 +    if request.starts_with("GET /api/balance") {
 +        let (status, json) = balance_json(path).await;
 +        send_json(stream, status, json).await?;
++        return Ok(());
++    }
++
++    if request.starts_with("GET /api/best_difficulty") {
++        send_json(stream, "200 OK", best_difficulty_json(path)).await?;
 +        return Ok(());
 +    }
 +
@@ -32,7 +37,7 @@ index 5e330d6..e2d9f0b 100644
      if request.starts_with("GET /api/status") {
          let kaspad_version = crate::kaspaapi::NODE_STATUS.lock().server_version.clone().unwrap_or_else(|| "-".to_string());
          let status_cfg = get_web_status_config();
-@@ -565,6 +576,7 @@ pub async fn start_web_server_all(port: &str) -> Result<(), Box<dyn std::error::
+@@ -565,6 +581,7 @@ pub async fn start_web_server_all(port: &str) -> Result<(), Box<dyn std::error::
      use tokio::net::TcpListener;
  
      init_metrics();
@@ -40,7 +45,15 @@ index 5e330d6..e2d9f0b 100644
  
      let addr_str = bind_addr_from_port(port);
      let addr: SocketAddr = addr_str.parse()?;
-@@ -1748,3 +1760,268 @@ min_share_diff: 8192
+@@ -757,6 +774,7 @@ pub fn record_block_found(worker: &WorkerContext, nonce: u64, bluescore: u64, ha
+         gauge.with_label_values(&label_refs).set(1.0);
+         remember_block_gauge_labels(gauge, labels);
+     }
++    start_new_best_diff_round();
+ }
+ 
+ /// Record a disconnect
+@@ -1748,3 +1766,445 @@ min_share_diff: 8192
          assert!(saved.contains("instances:"));
      }
  }
@@ -139,6 +152,7 @@ index 5e330d6..e2d9f0b 100644
 +    }
 +    tokio::spawn(async move {
 +        load_hashrate_history().await;
++        load_best_diff_state().await;
 +        let mut ticker = tokio::time::interval(Duration::from_secs(HASHRATE_SAMPLE_SECS));
 +        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 +        let mut since_save: u32 = 0;
@@ -166,6 +180,7 @@ index 5e330d6..e2d9f0b 100644
 +                    hist.pop_front();
 +                }
 +            }
++            save_best_diff_state_if_dirty().await;
 +            since_save = since_save.saturating_add(1);
 +            if since_save >= HASHRATE_SAVE_EVERY {
 +                since_save = 0;
@@ -309,11 +324,250 @@ index 5e330d6..e2d9f0b 100644
 +    );
 +    send_response(stream, response).await
 +}
++
++// ---------------------------------------------------------------------------
++// Best share difficulty per round (`/api/best_difficulty`).
++// A round runs from one confirmed block found by this bridge to the next.
++// Share difficulty uses the node's scale (max target / hash), so it compares
++// directly with the network difficulty: a share at or above it is a block.
++// ---------------------------------------------------------------------------
++
++/// 2^255: the node's maximum difficulty target as f64 (`MAX_DIFFICULTY_TARGET_AS_F64`).
++pub const KASPA_MAX_TARGET_F64: f64 = 5.78960446186581e76;
++const BEST_DIFF_MAX_EVENTS: usize = 5000;
++const BEST_DIFF_MAX_PAST_ROUNDS: usize = 20;
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct BestDiffEvent {
++    t: u64,
++    diff: f64,
++    wallet: String,
++    worker: String,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct BestDiffPastRound {
++    start: u64,
++    end: u64,
++    best: f64,
++    worker: String,
++    wallet: String,
++}
++
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++struct BestDiffState {
++    round_start: u64,
++    /// Each time a worker beats its own best this round, in time order.
++    events: Vec<BestDiffEvent>,
++    #[serde(default)]
++    past_rounds: Vec<BestDiffPastRound>,
++}
++
++static BEST_DIFF: OnceLock<parking_lot::Mutex<BestDiffState>> = OnceLock::new();
++static BEST_DIFF_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++fn best_diff_state() -> &'static parking_lot::Mutex<BestDiffState> {
++    BEST_DIFF.get_or_init(|| parking_lot::Mutex::new(BestDiffState { round_start: unix_now_secs(), ..Default::default() }))
++}
++
++fn best_diff_path() -> PathBuf {
++    hashrate_history_path().with_file_name("best_difficulty.json")
++}
++
++/// Record the achieved difficulty of a valid share.
++pub fn record_share_pow_difficulty(worker: &WorkerContext, diff: f64) {
++    if !diff.is_finite() || diff <= 0.0 {
++        return;
++    }
++    let mut st = best_diff_state().lock();
++    let current = st
++        .events
++        .iter()
++        .rev()
++        .find(|e| e.worker == worker.worker_name && e.wallet == worker.wallet)
++        .map(|e| e.diff)
++        .unwrap_or(0.0);
++    if diff <= current {
++        return;
++    }
++    st.events.push(BestDiffEvent { t: unix_now_secs(), diff, wallet: worker.wallet.clone(), worker: worker.worker_name.clone() });
++    let len = st.events.len();
++    if len > BEST_DIFF_MAX_EVENTS {
++        st.events.drain(0..len - BEST_DIFF_MAX_EVENTS);
++    }
++    BEST_DIFF_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Close the current round (called when a block found by this bridge is confirmed).
++fn start_new_best_diff_round() {
++    let mut st = best_diff_state().lock();
++    let now = unix_now_secs();
++    let start = st.round_start;
++    let best = st.events.iter().max_by(|a, b| a.diff.total_cmp(&b.diff)).cloned();
++    if let Some(best) = best {
++        st.past_rounds.push(BestDiffPastRound { start, end: now, best: best.diff, worker: best.worker, wallet: best.wallet });
++        let len = st.past_rounds.len();
++        if len > BEST_DIFF_MAX_PAST_ROUNDS {
++            st.past_rounds.drain(0..len - BEST_DIFF_MAX_PAST_ROUNDS);
++        }
++    }
++    st.events.clear();
++    st.round_start = now;
++    BEST_DIFF_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
++async fn load_best_diff_state() {
++    let path = best_diff_path();
++    let Ok(bytes) = tokio::fs::read(&path).await else {
++        return;
++    };
++    match serde_json::from_slice::<BestDiffState>(&bytes) {
++        Ok(loaded) => {
++            let mut st = best_diff_state().lock();
++            let fallback_start = st.round_start;
++            // Keep anything recorded before the file was read (normally nothing).
++            let mut events = loaded.events;
++            events.extend(st.events.drain(..));
++            *st = BestDiffState {
++                round_start: if loaded.round_start > 0 { loaded.round_start } else { fallback_start },
++                events,
++                past_rounds: loaded.past_rounds,
++            };
++            tracing::info!("Loaded best difficulty round state from {}", path.display());
++        }
++        Err(e) => tracing::warn!("Ignoring unreadable best difficulty state {}: {}", path.display(), e),
++    }
++}
++
++async fn save_best_diff_state_if_dirty() {
++    if !BEST_DIFF_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
++        return;
++    }
++    let snapshot = best_diff_state().lock().clone();
++    let Ok(json) = serde_json::to_vec(&snapshot) else {
++        return;
++    };
++    let path = best_diff_path();
++    let tmp = path.with_extension("json.tmp");
++    if let Err(e) = tokio::fs::write(&tmp, &json).await {
++        tracing::warn!("Could not save best difficulty state to {}: {}", tmp.display(), e);
++        BEST_DIFF_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
++        return;
++    }
++    if let Err(e) = tokio::fs::rename(&tmp, &path).await {
++        tracing::warn!("Could not save best difficulty state to {}: {}", path.display(), e);
++        BEST_DIFF_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++/// `/api/best_difficulty?wallet=kaspa:...`
++fn best_difficulty_json(path: &str) -> String {
++    let wallet = query_param(path, "wallet").map(|w| w.trim().to_string()).unwrap_or_default();
++    let st = best_diff_state().lock().clone();
++    let matches = |w: &str| wallet.is_empty() || w.contains(wallet.as_str());
++
++    let mut progression: Vec<(u64, f64)> = Vec::new();
++    let mut running = 0.0_f64;
++    let mut per_worker: Vec<&BestDiffEvent> = Vec::new();
++    let mut best: Option<&BestDiffEvent> = None;
++    for e in st.events.iter().filter(|e| matches(e.wallet.as_str())) {
++        if e.diff > running {
++            running = e.diff;
++            progression.push((e.t, e.diff));
++            best = Some(e);
++        }
++        // Events per worker only ever increase, so the last one is that worker's best.
++        if let Some(slot) = per_worker.iter_mut().find(|p| p.worker == e.worker && p.wallet == e.wallet) {
++            *slot = e;
++        } else {
++            per_worker.push(e);
++        }
++    }
++    per_worker.sort_by(|a, b| b.diff.total_cmp(&a.diff));
++    per_worker.truncate(20);
++
++    let past: Vec<&BestDiffPastRound> = st.past_rounds.iter().rev().filter(|r| matches(r.wallet.as_str())).take(10).collect();
++
++    serde_json::json!({
++        "roundStart": st.round_start,
++        "now": unix_now_secs(),
++        "wallet": wallet,
++        "best": best.map(|e| serde_json::json!({ "diff": e.diff, "worker": e.worker, "wallet": e.wallet, "t": e.t })),
++        "progression": progression,
++        "workers": per_worker.iter().map(|e| serde_json::json!({ "worker": e.worker, "wallet": e.wallet, "diff": e.diff, "t": e.t })).collect::<Vec<_>>(),
++        "pastRounds": past,
++    })
++    .to_string()
++}
+diff --git a/bridge/src/share_handler.rs b/bridge/src/share_handler.rs
+index c972876..2a19197 100644
+--- a/bridge/src/share_handler.rs
++++ b/bridge/src/share_handler.rs
+@@ -528,6 +528,8 @@ impl ShareHandler {
+         let mut invalid_share = false;
+         let mut pow_passed;
+         let mut pow_value;
++        // Difficulty this share actually reached, on the node's scale (for the dashboard's best difficulty)
++        let mut achieved_difficulty = 0.0_f64;
+         let max_jobs = state.max_jobs() as u64;
+ 
+         debug!("[SUBMIT] Starting PoW validation for job_id: {} (max_jobs: {})", current_job_id, max_jobs);
+@@ -1077,6 +1079,13 @@ impl ShareHandler {
+                 if invalid_share {
+                     debug!("found correct job ID: {} (submitted as {})", current_job_id, job_id);
+                 }
++                {
++                    use num_traits::ToPrimitive;
++                    let pv = pow_value.to_f64().unwrap_or(0.0);
++                    if pv > 0.0 {
++                        achieved_difficulty = crate::prom::KASPA_MAX_TARGET_F64 / pv;
++                    }
++                }
+                 invalid_share = false;
+                 break;
+             }
+@@ -1138,6 +1147,7 @@ impl ShareHandler {
+         }
+ 
+         record_share_found(&self.worker_prom_context(&ctx, ""), hash_value);
++        crate::prom::record_share_pow_difficulty(&self.worker_prom_context(&ctx, ""), achieved_difficulty);
+ 
+         {
+             let now = Instant::now();
 diff --git a/bridge/static/css/site.css b/bridge/static/css/site.css
-index eb13399..3ace901 100644
+index eb13399..cd8c7e8 100644
 --- a/bridge/static/css/site.css
 +++ b/bridge/static/css/site.css
-@@ -250,3 +250,23 @@ pre#raw {
+@@ -37,8 +37,8 @@ body > nav {
+   top: 0;
+   z-index: 10;
+   backdrop-filter: blur(20px);
+-  background: rgba(15, 21, 30, 0.6);
+-  border-bottom: 1px solid rgba(112, 199, 186, 0.18);
++  background: var(--nav-bg, rgba(15, 21, 30, 0.6));
++  border-bottom: 1px solid var(--nav-border, rgba(112, 199, 186, 0.18));
+ }
+ 
+ body::before,
+@@ -120,7 +120,7 @@ body::after {
+ .bg-surface-1:hover,
+ .bg-surface-2:hover {
+   transform: translateY(-1px);
+-  box-shadow: 0 26px 70px rgba(5, 12, 20, 0.52);
++  box-shadow: var(--shadow-hover, 0 26px 70px rgba(5, 12, 20, 0.52));
+ }
+ 
+ .border-card {
+@@ -163,7 +163,7 @@ tbody tr {
+ }
+ 
+ tbody tr:hover {
+-  background: rgba(112, 199, 186, 0.06);
++  background: var(--row-hover, rgba(112, 199, 186, 0.06));
+ }
+ 
+ .table-wrap {
+@@ -250,3 +250,132 @@ pre#raw {
  ::-webkit-scrollbar-track { background: var(--bg-1); }
  ::-webkit-scrollbar-thumb { background: var(--kaspa-primary); border-radius: 4px; }
  ::-webkit-scrollbar-thumb:hover { background: var(--kaspa-accent); }
@@ -321,36 +575,224 @@ index eb13399..3ace901 100644
 +/* ---- Same dark look on every OS and browser ----
 +   Without these, Windows draws dropdown lists, scrollbars, date pickers and
 +   autofilled inputs in light system colors, while macOS styles them differently. */
-+:root { color-scheme: dark; }
 +html {
 +  background-color: var(--bg-gradient-start);
 +  scrollbar-color: var(--kaspa-primary) var(--bg-1);
 +}
 +body { -moz-osx-font-smoothing: grayscale; }
 +select, input, textarea, button { color-scheme: dark; font-family: inherit; }
-+select option, select optgroup { background-color: #141c26; color: #e8f4f0; }
++select option, select optgroup { background-color: var(--input-bg); color: var(--text-strong); }
 +input:-webkit-autofill,
 +input:-webkit-autofill:hover,
 +input:-webkit-autofill:focus {
-+  -webkit-text-fill-color: #ffffff;
-+  -webkit-box-shadow: 0 0 0 1000px #141c26 inset;
-+  caret-color: #ffffff;
++  -webkit-text-fill-color: var(--text-strong);
++  -webkit-box-shadow: 0 0 0 1000px var(--input-bg) inset;
++  caret-color: var(--text-strong);
 +  transition: background-color 9999s ease-out 0s;
 +}
++
++/* =========================================================================
++   Themes: Dark (default), Light, Kaspa. Chosen from the nav dropdown and
++   stored in the browser (localStorage "ks_bridge_theme").
++   Tailwind's white/gray text classes are mapped to theme variables so the
++   same markup works in every theme.
++   ========================================================================= */
++html[data-theme] {
++  --text-strong: #ffffff;
++  --text-soft: #d1d5db;
++  --text-dim: #9ca3af;
++  --text-faint: #6b7280;
++  --chart-grid: #1f2937;
++  --chart-hole: #0b1220;
++  --input-bg: #141c26;
++  --warn: #fde047;
++  --warn-strong: #facc15;
++  --bad: #f87171;
++  --good: #4ade80;
++  color-scheme: dark;
++}
++
++html[data-theme="light"] {
++  --kaspa-primary: #138577;
++  --kaspa-accent: #0c9c86;
++  --bg-gradient-start: #eef3f5;
++  --bg-gradient-mid: #e1ebee;
++  --text-primary: #0f172a;
++  --text-secondary: #475569;
++  --card-border: rgba(19, 133, 119, 0.22);
++  --border-strong: rgba(19, 133, 119, 0.40);
++  --surface-1: rgba(255, 255, 255, 0.72);
++  --surface-2: rgba(255, 255, 255, 0.90);
++  --shadow-soft: 0 14px 40px rgba(15, 23, 42, 0.08);
++  --shadow-hover: 0 18px 48px rgba(15, 23, 42, 0.12);
++  --nav-bg: rgba(255, 255, 255, 0.75);
++  --nav-border: rgba(19, 133, 119, 0.20);
++  --row-hover: rgba(19, 133, 119, 0.07);
++  --text-strong: #0f172a;
++  --text-soft: #334155;
++  --text-dim: #5b6b7c;
++  --text-faint: #7b8794;
++  --chart-grid: #d5e0e4;
++  --chart-hole: #ffffff;
++  --input-bg: #ffffff;
++  --warn: #a16207;
++  --warn-strong: #854d0e;
++  --bad: #dc2626;
++  --good: #15803d;
++  color-scheme: light;
++}
++
++html[data-theme="kaspa"] {
++  --kaspa-primary: #49eacb;
++  --kaspa-accent: #70c7ba;
++  --bg-gradient-start: #062724;
++  --bg-gradient-mid: #0b3b36;
++  --text-primary: #eafffb;
++  --text-secondary: #a6dcd3;
++  --card-border: rgba(73, 234, 203, 0.30);
++  --border-strong: rgba(73, 234, 203, 0.55);
++  --surface-1: rgba(7, 48, 44, 0.62);
++  --surface-2: rgba(9, 58, 53, 0.80);
++  --shadow-soft: 0 22px 60px rgba(0, 20, 18, 0.45);
++  --shadow-hover: 0 26px 70px rgba(0, 20, 18, 0.55);
++  --nav-bg: rgba(6, 39, 36, 0.70);
++  --nav-border: rgba(73, 234, 203, 0.25);
++  --row-hover: rgba(73, 234, 203, 0.08);
++  --text-strong: #f0fffc;
++  --text-soft: #cdeee8;
++  --text-dim: #8fcfc4;
++  --text-faint: #6fb0a6;
++  --chart-grid: #165249;
++  --chart-hole: #062724;
++  --input-bg: #0b3b36;
++}
++
++html[data-theme] body { color: var(--text-primary); }
++html[data-theme] .text-white { color: var(--text-strong); }
++html[data-theme] .text-gray-200,
++html[data-theme] .text-gray-300 { color: var(--text-soft); }
++html[data-theme] .text-gray-400 { color: var(--text-dim); }
++html[data-theme] .text-gray-500 { color: var(--text-faint); }
++html[data-theme] .placeholder-gray-400::placeholder { color: var(--text-dim); }
++html[data-theme] .text-yellow-300,
++html[data-theme] .text-yellow-400 { color: var(--warn); }
++html[data-theme] .hover\:text-yellow-200:hover { color: var(--warn-strong); }
++html[data-theme] .text-red-400 { color: var(--bad); }
++html[data-theme] .text-green-400 { color: var(--good); }
++/* Text on solid Kaspa-colored buttons stays white in every theme */
++html[data-theme] .bg-kaspa-primary.text-white,
++html[data-theme] .bg-kaspa-primary .text-white { color: #ffffff; }
++html[data-theme="kaspa"] .bg-kaspa-primary.text-white,
++html[data-theme="kaspa"] .bg-kaspa-primary .text-white { color: #062724; }
++html[data-theme="light"] .loader { border-color: rgba(15, 23, 42, 0.10); border-top-color: var(--kaspa-primary); }
++html[data-theme="light"] body::before,
++html[data-theme="light"] body::after { opacity: 0.30; }
++
++/* Theme dropdown in the nav */
++.theme-select {
++  background-color: var(--surface-2);
++  color: var(--text-strong);
++  border: 1px solid var(--border);
++}
++.theme-select:hover,
++.theme-select:focus { border-color: var(--kaspa-primary); outline: none; }
++
++/* Best difficulty bars */
++.bd-track { background: var(--chart-grid); border-radius: 9999px; height: 6px; overflow: hidden; }
++.bd-fill { background: linear-gradient(90deg, var(--kaspa-accent), var(--kaspa-primary)); height: 100%; border-radius: 9999px; }
 diff --git a/bridge/static/index.html b/bridge/static/index.html
-index 716593d..0359266 100644
+index 716593d..f5da193 100644
 --- a/bridge/static/index.html
 +++ b/bridge/static/index.html
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,15 @@
  <head>
    <meta charset="utf-8" />
    <meta name="viewport" content="width=device-width, initial-scale=1" />
-+  <meta name="color-scheme" content="dark" />
++  <meta name="color-scheme" content="dark light" />
++  <script>
++    (function () {
++      var t = 'dark';
++      try { t = localStorage.getItem('ks_bridge_theme') || 'dark'; } catch (e) {}
++      if (['dark', 'light', 'kaspa'].indexOf(t) < 0) t = 'dark';
++      document.documentElement.setAttribute('data-theme', t);
++    })();
++  </script>
    <title>RK-Stratum</title>
    <script src="https://cdn.tailwindcss.com"></script>
    <link rel="preconnect" href="https://fonts.googleapis.com">
-@@ -163,6 +164,45 @@
+@@ -23,6 +32,14 @@
+             <div class="loader" id="status-loader"></div>
+             <span id="status-text" class="status-dot status-dot--loading" title="Loading"></span>
+           </div>
++          <label class="flex items-center gap-2">
++            <span class="hidden lg:inline text-xs text-gray-400">Theme</span>
++            <select id="themeSelect" aria-label="Color theme" class="theme-select rounded-lg px-2 py-1.5 sm:px-3 sm:py-2 text-xs sm:text-sm font-medium">
++              <option value="dark">Dark</option>
++              <option value="light">Light</option>
++              <option value="kaspa">Kaspa</option>
++            </select>
++          </label>
+           <div class="flex items-center gap-2 sm:gap-3">
+             <div class="bg-surface-2 border border-card px-2 py-1.5 sm:px-4 sm:py-2 rounded-lg text-xs sm:text-sm">
+               <div class="text-[10px] sm:text-xs text-gray-400">Server Time</div>
+@@ -139,7 +156,8 @@
        </div>
+       </div>
+ 
+-      <div class="bg-surface-2 rounded-lg p-6 border border-card xl:col-span-6">
++      <div class="xl:col-span-6 flex flex-col gap-6 min-w-0">
++      <div class="bg-surface-2 rounded-lg p-6 border border-card">
+         <div class="flex items-center justify-between gap-4 mb-4">
+           <h3 class="text-lg font-semibold kaspa-primary">Blocks Mined</h3>
+           <div class="flex items-center gap-3">
+@@ -161,8 +179,91 @@
+           </div>
+         </div>
+       </div>
++
++      <div class="bg-surface-2 rounded-lg p-6 border border-card">
++        <div class="flex items-center justify-between gap-4 mb-4">
++          <div class="min-w-0">
++            <h3 class="text-lg font-semibold kaspa-primary">Best Difficulty</h3>
++            <div id="bestDiffScope" class="text-xs text-gray-400">This round, since the last block found</div>
++          </div>
++          <button type="button" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary flex items-center gap-2" data-collapsible-toggle="bestDiff" aria-expanded="true">
++            <svg class="h-4 w-4 transition-transform" data-collapsible-icon="bestDiff" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 10.94l3.71-3.71a.75.75 0 1 1 1.06 1.06l-4.24 4.24a.75.75 0 0 1-1.06 0L5.21 8.29a.75.75 0 0 1 .02-1.08z" clip-rule="evenodd"/></svg>
++            <span data-collapsible-label="bestDiff">Collapse</span>
++          </button>
++        </div>
++        <div data-collapsible-body="bestDiff">
++          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-3 text-sm">
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2 min-w-0">
++              <div class="text-xs text-gray-400">Best this round</div>
++              <div id="bestDiffValue" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2 min-w-0">
++              <div class="text-xs text-gray-400">Of network difficulty</div>
++              <div id="bestDiffPct" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2 min-w-0">
++              <div class="text-xs text-gray-400">Round time</div>
++              <div id="bestDiffRound" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2 min-w-0">
++              <div class="text-xs text-gray-400">Found by</div>
++              <div id="bestDiffWorker" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++          </div>
++          <div class="bd-track mb-4" title="Best share difficulty as a share of the network difficulty (100% = a block)"><div id="bestDiffBar" class="bd-fill" style="width:0%"></div></div>
++          <div class="relative">
++            <div id="bestDiffChart" class="w-full" style="min-height:200px"></div>
++            <div id="bestDiffTooltip" class="hidden absolute pointer-events-none bg-surface-1 border border-card rounded-lg px-3 py-1.5 text-xs whitespace-nowrap"></div>
++          </div>
++          <div class="mt-4">
++            <div class="text-xs text-gray-400 mb-2">Best per worker this round</div>
++            <div id="bestDiffWorkers" class="space-y-2 text-sm"></div>
++          </div>
++          <div id="bestDiffPast" class="mt-4 text-xs text-gray-400"></div>
++        </div>
++      </div>
++      </div>
      </div>
  
 +    <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8">
@@ -395,19 +837,307 @@ index 716593d..0359266 100644
      <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8 xl:col-span-12">
          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
            <h3 class="text-lg font-semibold kaspa-primary">Recent Blocks</h3>
-@@ -287,6 +327,7 @@
+@@ -287,6 +388,9 @@
    </div>
  
    <script src="static/js/dashboard.js"></script>
 +  <script src="static/js/hashrate-chart.js"></script>
++  <script src="static/js/best-difficulty.js"></script>
++  <script src="static/js/theme.js"></script>
  
    <div id="toast" class="hidden fixed right-4 top-4 z-50 bg-surface-1 border border-card px-4 py-2 rounded-lg text-sm text-white"></div>
  </body>
+diff --git a/bridge/static/js/best-difficulty.js b/bridge/static/js/best-difficulty.js
+new file mode 100644
+index 0000000..42ac938
+--- /dev/null
++++ b/bridge/static/js/best-difficulty.js
+@@ -0,0 +1,255 @@
++// Best Difficulty panel: the highest share difficulty reached this round
++// (since the last block this bridge found), compared with the network
++// difficulty. A share at or above the network difficulty is a block.
++// Data comes from /api/best_difficulty.
++(function initBestDifficulty() {
++  const FETCH_EVERY_MS = 15000;
++  const HEIGHT = 200;
++
++  const chartEl = document.getElementById('bestDiffChart');
++  const tipEl = document.getElementById('bestDiffTooltip');
++  if (!chartEl) return;
++
++  let data = null;
++  let lastKey = '';
++  let lastFetch = 0;
++  let inflight = false;
++  let layout = null;
++
++  const esc = (v) => (typeof escapeHtmlAttr === 'function'
++    ? escapeHtmlAttr(String(v ?? ''))
++    : String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
++  const fmtDiff = (d) => (typeof formatDifficulty === 'function' ? formatDifficulty(d) : Number(d).toExponential(2));
++  const fmtDur = (s) => (typeof formatUptime === 'function' ? formatUptime(s) : `${Math.round(s / 60)}m`);
++  const currentWallet = () => (typeof getWalletFilter === 'function' ? getWalletFilter() : '');
++  const networkDiff = () => {
++    const n = Number(window.ksLastStats && window.ksLastStats.networkDifficulty);
++    return Number.isFinite(n) && n > 0 ? n : 0;
++  };
++  const shortWallet = (w) => (w && w.length > 22 ? `${w.slice(0, 12)}…${w.slice(-6)}` : (w || ''));
++
++  function setText(id, text) {
++    const el = document.getElementById(id);
++    if (el) el.textContent = text;
++  }
++
++  function formatPct(p) {
++    if (!(p > 0)) return '0%';
++    if (p >= 100) return '100% (block)';
++    if (p >= 1) return `${p.toFixed(2)}%`;
++    if (p >= 0.001) return `${p.toFixed(4)}%`;
++    return `${p.toExponential(2)}%`;
++  }
++
++  function renderSummary() {
++    const net = networkDiff();
++    const best = data && data.best;
++    const wallet = currentWallet();
++    setText('bestDiffScope', wallet
++      ? 'This round, filtered by wallet search'
++      : 'This round, since the last block found');
++    setText('bestDiffValue', best ? fmtDiff(best.diff) : '-');
++    const pct = best && net ? (best.diff / net) * 100 : 0;
++    setText('bestDiffPct', best && net ? formatPct(pct) : '-');
++    const now = data ? Number(data.now) : 0;
++    setText('bestDiffRound', data && data.roundStart ? fmtDur(Math.max(0, now - Number(data.roundStart))) : '-');
++    setText('bestDiffWorker', best ? best.worker || '-' : '-');
++    const bar = document.getElementById('bestDiffBar');
++    if (bar) bar.style.width = `${Math.min(100, Math.max(pct > 0 ? 0.6 : 0, pct))}%`;
++  }
++
++  function renderWorkers() {
++    const el = document.getElementById('bestDiffWorkers');
++    if (!el) return;
++    const workers = (data && Array.isArray(data.workers)) ? data.workers.slice(0, 8) : [];
++    if (!workers.length) {
++      el.innerHTML = '<div class="text-gray-400">No shares yet this round.</div>';
++      return;
++    }
++    const top = workers[0].diff || 1;
++    el.innerHTML = workers.map((w) => `
++      <div>
++        <div class="flex items-baseline justify-between gap-3">
++          <div class="min-w-0 truncate"><span class="text-white font-medium">${esc(w.worker)}</span>
++            <span class="text-xs text-gray-500">${esc(shortWallet(w.wallet))}</span></div>
++          <div class="text-white tabular-nums shrink-0">${fmtDiff(w.diff)}</div>
++        </div>
++        <div class="bd-track mt-1"><div class="bd-fill" style="width:${Math.max(1, (w.diff / top) * 100).toFixed(1)}%"></div></div>
++      </div>`).join('');
++  }
++
++  function renderPast() {
++    const el = document.getElementById('bestDiffPast');
++    if (!el) return;
++    const past = (data && Array.isArray(data.pastRounds)) ? data.pastRounds.slice(0, 5) : [];
++    if (!past.length) { el.innerHTML = ''; return; }
++    el.innerHTML = `<div class="mb-2">Previous rounds (each ended with a block)</div>
++      <div class="space-y-1">${past.map((r) => `
++        <div class="flex items-baseline justify-between gap-3">
++          <span class="truncate">${esc(new Date(Number(r.end) * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))}
++            · ${esc(fmtDur(Math.max(0, Number(r.end) - Number(r.start))))}</span>
++          <span class="shrink-0"><span class="text-white tabular-nums">${fmtDiff(r.best)}</span> ${esc(r.worker)}</span>
++        </div>`).join('')}</div>`;
++  }
++
++  function renderChart() {
++    const width = chartEl.clientWidth;
++    if (!width) return;
++    const prog = (data && Array.isArray(data.progression)) ? data.progression.filter((p) => Array.isArray(p) && p[1] > 0) : [];
++    const net = networkDiff();
++    if (!prog.length) {
++      layout = null;
++      chartEl.innerHTML = `<div class="flex items-center justify-center text-sm text-gray-400 text-center px-4" style="height:${HEIGHT}px">
++        No shares yet this round. The chart starts with the first accepted share.</div>`;
++      return;
++    }
++
++    const pad = { l: 64, r: 12, t: 14, b: 26 };
++    const innerW = Math.max(10, width - pad.l - pad.r);
++    const innerH = HEIGHT - pad.t - pad.b;
++    const t0 = Number(data.roundStart) || prog[0][0];
++    const t1 = Math.max(Number(data.now) || prog[prog.length - 1][0], t0 + 60);
++    const best = prog[prog.length - 1][1];
++    const lo = Math.pow(10, Math.floor(Math.log10(prog[0][1] / 2)));
++    const hi = Math.pow(10, Math.ceil(Math.log10(Math.max(best, net || best) * 1.5)));
++    const lgLo = Math.log10(lo);
++    const lgHi = Math.max(Math.log10(hi), lgLo + 1);
++    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * innerW;
++    const y = (v) => pad.t + innerH - ((Math.log10(v) - lgLo) / (lgHi - lgLo)) * innerH;
++
++    // Step line: each new best holds until the next one, up to now
++    let d = `M${x(prog[0][0]).toFixed(1)},${y(prog[0][1]).toFixed(1)}`;
++    for (let i = 1; i < prog.length; i++) {
++      d += ` H${x(prog[i][0]).toFixed(1)} V${y(prog[i][1]).toFixed(1)}`;
++    }
++    d += ` H${x(t1).toFixed(1)}`;
++
++    let grid = '';
++    const decades = lgHi - lgLo;
++    const step = decades > 8 ? 2 : 1;
++    for (let e = Math.ceil(lgLo); e <= Math.floor(lgHi); e += step) {
++      const yy = y(Math.pow(10, e)).toFixed(1);
++      grid += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yy}" y2="${yy}" style="stroke:var(--chart-grid)" stroke-width="1"/>`;
++      grid += `<text x="${pad.l - 8}" y="${yy}" text-anchor="end" dominant-baseline="middle" style="fill:var(--text-dim)" font-size="11">${fmtDiff(Math.pow(10, e))}</text>`;
++    }
++    const ticks = Math.max(2, Math.min(5, Math.floor(innerW / 120)));
++    const span = t1 - t0;
++    for (let i = 0; i <= ticks; i++) {
++      const t = t0 + (span / ticks) * i;
++      const anchor = i === 0 ? 'start' : (i === ticks ? 'end' : 'middle');
++      const dt = new Date(t * 1000);
++      const label = span > 86400
++        ? dt.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit' })
++        : dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
++      grid += `<text x="${x(t).toFixed(1)}" y="${HEIGHT - 6}" text-anchor="${anchor}" style="fill:var(--text-dim)" font-size="11">${label}</text>`;
++    }
++
++    let netLine = '';
++    if (net > 0) {
++      const yn = y(net).toFixed(1);
++      netLine = `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yn}" y2="${yn}" style="stroke:var(--warn)" stroke-width="1.5" stroke-dasharray="6 4"/>
++        <text x="${width - pad.r}" y="${(Number(yn) - 5).toFixed(1)}" text-anchor="end" style="fill:var(--warn)" font-size="11">Network difficulty (block) ${fmtDiff(net)}</text>`;
++    }
++
++    const dots = prog.map((p) => `<circle cx="${x(p[0]).toFixed(1)}" cy="${y(p[1]).toFixed(1)}" r="2.5" style="fill:var(--kaspa-accent)"/>`).join('');
++
++    chartEl.innerHTML = `
++      <svg width="${width}" height="${HEIGHT}" viewBox="0 0 ${width} ${HEIGHT}" style="display:block">
++        ${grid}
++        ${netLine}
++        <path d="${d}" fill="none" style="stroke:var(--kaspa-primary)" stroke-width="2" stroke-linejoin="round"/>
++        ${dots}
++        <circle id="bestDiffDot" r="5" fill="none" style="stroke:var(--kaspa-accent)" stroke-width="2" visibility="hidden"/>
++      </svg>`;
++    layout = { x, y, pad, width, prog };
++  }
++
++  function render() {
++    renderSummary();
++    renderChart();
++    renderWorkers();
++    renderPast();
++  }
++
++  function onMove(evt) {
++    if (!layout || !tipEl) return;
++    const rect = chartEl.getBoundingClientRect();
++    const px = evt.clientX - rect.left;
++    let best = null;
++    let bestDist = Infinity;
++    for (const p of layout.prog) {
++      const dist = Math.abs(layout.x(p[0]) - px);
++      if (dist < bestDist) { bestDist = dist; best = p; }
++    }
++    if (!best || bestDist > 40) { onLeave(); return; }
++    const cx = layout.x(best[0]);
++    const cy = layout.y(best[1]);
++    const dot = document.getElementById('bestDiffDot');
++    if (dot) { dot.setAttribute('cx', cx); dot.setAttribute('cy', cy); dot.setAttribute('visibility', 'visible'); }
++    const net = networkDiff();
++    tipEl.innerHTML = `<div class="font-semibold text-white tabular-nums">${fmtDiff(best[1])}${net ? ` · ${formatPct((best[1] / net) * 100)}` : ''}</div>
++      <div class="text-gray-400">New best at ${new Date(best[0] * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</div>`;
++    tipEl.classList.remove('hidden');
++    const tipW = tipEl.offsetWidth;
++    tipEl.style.left = `${Math.min(Math.max(cx - tipW / 2, 0), rect.width - tipW)}px`;
++    tipEl.style.top = `${Math.max(cy - 58, 0)}px`;
++  }
++
++  function onLeave() {
++    if (tipEl) tipEl.classList.add('hidden');
++    const dot = document.getElementById('bestDiffDot');
++    if (dot) dot.setAttribute('visibility', 'hidden');
++  }
++
++  async function load(force) {
++    const wallet = currentWallet();
++    const key = wallet;
++    const due = Date.now() - lastFetch >= FETCH_EVERY_MS;
++    if (inflight || (!force && key === lastKey && !due)) return;
++    inflight = true;
++    try {
++      const params = new URLSearchParams();
++      if (wallet) params.set('wallet', wallet);
++      const res = await fetch(`api/best_difficulty?${params}`, { cache: 'no-store' });
++      if (!res.ok) throw new Error(`HTTP ${res.status}`);
++      data = await res.json();
++      lastKey = key;
++      lastFetch = Date.now();
++      render();
++    } catch (e) {
++      lastFetch = Date.now();
++      layout = null;
++      chartEl.innerHTML = `<div class="flex items-center justify-center text-sm text-gray-400" style="height:${HEIGHT}px">Best difficulty unavailable (${esc(e.message || e)}).</div>`;
++    } finally {
++      inflight = false;
++    }
++  }
++
++  chartEl.addEventListener('mousemove', onMove);
++  chartEl.addEventListener('mouseleave', onLeave);
++  chartEl.addEventListener('touchstart', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  chartEl.addEventListener('touchmove', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  chartEl.addEventListener('touchend', onLeave);
++
++  let resizeTimer;
++  window.addEventListener('resize', () => {
++    clearTimeout(resizeTimer);
++    resizeTimer = setTimeout(() => { if (data) renderChart(); }, 150);
++  });
++  const toggle = document.querySelector('[data-collapsible-toggle="bestDiff"]');
++  if (toggle) toggle.addEventListener('click', () => setTimeout(() => { if (data) renderChart(); }, 60));
++
++  // Refetch every 15 s or right away when the wallet search changes; keep the
++  // round timer and network line current in between.
++  let ticks = 0;
++  setInterval(() => {
++    if (document.hidden) return;
++    load(false);
++    ticks += 1;
++    if (data && ticks % 5 === 0) {
++      data.now = Number(data.now) + 10;
++      renderSummary();
++    }
++  }, 2000);
++  load(true);
++})();
 diff --git a/bridge/static/js/dashboard.js b/bridge/static/js/dashboard.js
-index 1f29c31..0301f69 100644
+index 1f29c31..d21fe57 100644
 --- a/bridge/static/js/dashboard.js
 +++ b/bridge/static/js/dashboard.js
-@@ -638,6 +638,140 @@ function getWalletFilterFromStorage() {
+@@ -110,6 +110,8 @@ function formatDifficulty(d) {
+   const n = Number(d);
+   if (!Number.isFinite(n) || n <= 0) return '-';
+   // show in scientific-ish compact form similar to terminal
++  if (n >= 1e18) return `${(n/1e18).toFixed(2)}E`;
++  if (n >= 1e15) return `${(n/1e15).toFixed(2)}P`;
+   if (n >= 1e12) return `${(n/1e12).toFixed(2)}T`;
+   if (n >= 1e9) return `${(n/1e9).toFixed(2)}G`;
+   if (n >= 1e6) return `${(n/1e6).toFixed(2)}M`;
+@@ -590,11 +592,11 @@ function renderDonutChart(containerId, legendId, items, emptyMessage) {
+ 
+   container.innerHTML = `
+     <svg viewBox="0 0 42 42" width="256" height="256" style="width: 256px; height: 256px;" class="w-64 h-64">
+-      <circle r="${radius}" cx="21" cy="21" fill="transparent" stroke="#1f2937" stroke-width="6" pathLength="100" stroke-dasharray="100 0" />
++      <circle r="${radius}" cx="21" cy="21" fill="transparent" style="stroke:var(--chart-grid)" stroke-width="6" pathLength="100" stroke-dasharray="100 0" />
+       ${segments}
+-      <circle r="10" cx="21" cy="21" fill="#0b1220" />
+-      <text x="21" y="21" text-anchor="middle" dominant-baseline="central" fill="#ffffff" font-size="4" font-weight="600">${total}</text>
+-      <text x="21" y="26" text-anchor="middle" dominant-baseline="central" fill="#9ca3af" font-size="2.8">blocks</text>
++      <circle r="10" cx="21" cy="21" style="fill:var(--chart-hole)" />
++      <text x="21" y="21" text-anchor="middle" dominant-baseline="central" style="fill:var(--text-strong)" font-size="4" font-weight="600">${total}</text>
++      <text x="21" y="26" text-anchor="middle" dominant-baseline="central" style="fill:var(--text-dim)" font-size="2.8">blocks</text>
+     </svg>
+   `;
+ 
+@@ -638,6 +640,140 @@ function getWalletFilterFromStorage() {
    }
  }
  
@@ -548,7 +1278,7 @@ index 1f29c31..0301f69 100644
  function renderWalletSummary(stats, filter) {
    const el = document.getElementById('walletSummary');
    if (!el) return;
-@@ -661,6 +795,7 @@ function renderWalletSummary(stats, filter) {
+@@ -661,6 +797,7 @@ function renderWalletSummary(stats, filter) {
  
    el.classList.remove('hidden');
    el.innerHTML = `
@@ -556,7 +1286,7 @@ index 1f29c31..0301f69 100644
      <div class="flex items-start justify-between gap-4">
        <div class="min-w-0">
          <div class="text-xs text-gray-400">Wallet</div>
-@@ -689,6 +824,7 @@ function renderWalletSummary(stats, filter) {
+@@ -689,6 +826,7 @@ function renderWalletSummary(stats, filter) {
        </div>
      </div>
    `;
@@ -564,7 +1294,15 @@ index 1f29c31..0301f69 100644
  }
  
  const COLLAPSE_KEY = 'ks_bridge_collapsed_sections_v1';
-@@ -1303,6 +1439,7 @@ document.getElementById('refreshBtn').addEventListener('click', refresh);
+@@ -822,6 +960,7 @@ async function refresh() {
+     } else {
+       setText('bridgeUptime', '-');
+     }
++    window.ksLastStats = mergedStats;
+     document.getElementById('networkDifficulty').textContent = formatDifficulty(mergedStats.networkDifficulty);
+     document.getElementById('networkBlockCount').textContent = mergedStats.networkBlockCount ?? '-';
+ 
+@@ -1303,6 +1442,7 @@ document.getElementById('refreshBtn').addEventListener('click', refresh);
      const v = normalizeWalletFilter(input?.value);
      setWalletFilter(v);
      refresh();
@@ -574,7 +1312,7 @@ index 1f29c31..0301f69 100644
    const doClear = () => {
 diff --git a/bridge/static/js/hashrate-chart.js b/bridge/static/js/hashrate-chart.js
 new file mode 100644
-index 0000000..2f93215
+index 0000000..40d3506
 --- /dev/null
 +++ b/bridge/static/js/hashrate-chart.js
 @@ -0,0 +1,210 @@
@@ -677,29 +1415,29 @@ index 0000000..2f93215
 +    for (let i = 0; i <= 4; i++) {
 +      const v = (yMax / 4) * i;
 +      const yy = y(v).toFixed(1);
-+      grid += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yy}" y2="${yy}" stroke="#1f2937" stroke-width="1"/>`;
-+      grid += `<text x="${pad.l - 8}" y="${yy}" text-anchor="end" dominant-baseline="middle" fill="#9ca3af" font-size="11">${i === 0 ? '0' : fmtHs(v)}</text>`;
++      grid += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yy}" y2="${yy}" style="stroke:var(--chart-grid)" stroke-width="1"/>`;
++      grid += `<text x="${pad.l - 8}" y="${yy}" text-anchor="end" dominant-baseline="middle" style="fill:var(--text-dim)" font-size="11">${i === 0 ? '0' : fmtHs(v)}</text>`;
 +    }
 +    const ticks = Math.max(2, Math.min(6, Math.floor(innerW / 110)));
 +    for (let i = 0; i <= ticks; i++) {
 +      const t = t0 + ((t1 - t0) / ticks) * i;
 +      const anchor = i === 0 ? 'start' : (i === ticks ? 'end' : 'middle');
-+      grid += `<text x="${x(t).toFixed(1)}" y="${height - 8}" text-anchor="${anchor}" fill="#9ca3af" font-size="11">${timeLabel(t)}</text>`;
++      grid += `<text x="${x(t).toFixed(1)}" y="${height - 8}" text-anchor="${anchor}" style="fill:var(--text-dim)" font-size="11">${timeLabel(t)}</text>`;
 +    }
 +
 +    chartEl.innerHTML = `
 +      <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="display:block">
 +        <defs>
 +          <linearGradient id="hashrateFill" x1="0" y1="0" x2="0" y2="1">
-+            <stop offset="0%" stop-color="#70c7ba" stop-opacity="0.35"/>
-+            <stop offset="100%" stop-color="#70c7ba" stop-opacity="0.02"/>
++            <stop offset="0%" style="stop-color:var(--kaspa-primary)" stop-opacity="0.35"/>
++            <stop offset="100%" style="stop-color:var(--kaspa-primary)" stop-opacity="0.02"/>
 +          </linearGradient>
 +        </defs>
 +        ${grid}
 +        <path d="${area}" fill="url(#hashrateFill)"/>
-+        <path d="${line}" fill="none" stroke="#70c7ba" stroke-width="2" stroke-linejoin="round"/>
-+        <line id="hashrateCursor" x1="0" x2="0" y1="${pad.t}" y2="${pad.t + innerH}" stroke="#49eacb" stroke-width="1" visibility="hidden"/>
-+        <circle id="hashrateDot" r="4" fill="#49eacb" visibility="hidden"/>
++        <path d="${line}" fill="none" style="stroke:var(--kaspa-primary)" stroke-width="2" stroke-linejoin="round"/>
++        <line id="hashrateCursor" x1="0" x2="0" y1="${pad.t}" y2="${pad.t + innerH}" style="stroke:var(--kaspa-accent)" stroke-width="1" visibility="hidden"/>
++        <circle id="hashrateDot" r="4" style="fill:var(--kaspa-accent)" visibility="hidden"/>
 +      </svg>`;
 +    layout = { x, y, pad, innerW, t0, t1, width };
 +  }
@@ -788,3 +1526,44 @@ index 0000000..2f93215
 +  paintRangeButtons();
 +  load(true);
 +})();
+diff --git a/bridge/static/js/theme.js b/bridge/static/js/theme.js
+new file mode 100644
+index 0000000..105db3c
+--- /dev/null
++++ b/bridge/static/js/theme.js
+@@ -0,0 +1,16 @@
++// Color theme dropdown: Dark (default), Light, Kaspa. The choice is stored in
++// this browser; the inline script in <head> applies it before the page paints.
++(function initThemeSelect() {
++  const KEY = 'ks_bridge_theme';
++  const THEMES = ['dark', 'light', 'kaspa'];
++  const select = document.getElementById('themeSelect');
++  const current = document.documentElement.getAttribute('data-theme') || 'dark';
++  if (!select) return;
++  select.value = THEMES.includes(current) ? current : 'dark';
++  select.addEventListener('change', () => {
++    const theme = THEMES.includes(select.value) ? select.value : 'dark';
++    document.documentElement.setAttribute('data-theme', theme);
++    try { localStorage.setItem(KEY, theme); } catch { /* ignore */ }
++    window.dispatchEvent(new CustomEvent('ks-theme-change', { detail: theme }));
++  });
++})();
+diff --git a/bridge/static/raw.html b/bridge/static/raw.html
+index 7c04342..f170c99 100644
+--- a/bridge/static/raw.html
++++ b/bridge/static/raw.html
+@@ -9,6 +9,14 @@
+   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+   <link rel="stylesheet" href="static/css/site.css">
++  <script>
++    (function () {
++      var t = 'dark';
++      try { t = localStorage.getItem('ks_bridge_theme') || 'dark'; } catch (e) {}
++      if (['dark', 'light', 'kaspa'].indexOf(t) < 0) t = 'dark';
++      document.documentElement.setAttribute('data-theme', t);
++    })();
++  </script>
+ </head>
+ <body>
+   <nav class="bg-surface-1 border-b border-card relative">

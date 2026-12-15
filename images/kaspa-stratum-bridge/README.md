@@ -55,8 +55,16 @@ The image applies `patches/` on top of upstream rusty-kaspa:
 - **USD value:** the balance also shows its value in USD. Your browser fetches the
   KAS price from api.kaspa.org (CoinGecko as a fallback) once a minute; the wallet
   address is never sent to either service.
-- **Consistent dark theme:** the page declares `color-scheme: dark`, so dropdowns,
-  scrollbars and inputs look the same on Windows and macOS.
+- **Themes:** a Theme menu in the top bar switches between Dark, Light and Kaspa.
+  The choice is saved in the browser. Each theme sets `color-scheme`, so dropdowns,
+  scrollbars and inputs match on Windows and macOS.
+- **Best difficulty:** every accepted share's actual difficulty is computed on the
+  node's scale (2^255 / hash), so it compares directly with the network difficulty
+  (a share at or above it is a block). The panel shows the best this round (a round
+  ends when a block found by this bridge is confirmed), its % of the network
+  difficulty, each new best over time, the best per worker, and the last rounds.
+  Saved to `best_difficulty.json` in the data folder.
+  API: `/api/best_difficulty?wallet=kaspa:...`
 
 ## Config
 
