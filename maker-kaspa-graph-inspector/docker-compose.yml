@@ -44,8 +44,8 @@ services:
       # Container of the Rusty Kaspad app from the Umbrel App Store
       KASPAD_HOST: rusty-kaspad_kaspad_1
       KASPAD_GRPC_PORT: "16110"
-      # Hours of history to load and keep. A day takes about 1.5 GB.
-      HISTORY_HOURS: "6"
+      # Hours of history to load and keep. An hour takes about 60 MB.
+      HISTORY_HOURS: "1"
       POSTGRES_HOST: maker-kaspa-graph-inspector_db_1
       POSTGRES_DB: kgi
       POSTGRES_USER: kgi

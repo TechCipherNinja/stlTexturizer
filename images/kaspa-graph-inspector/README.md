@@ -23,7 +23,7 @@ Umbrel. Packages [kaspa-live/kaspa-graph-inspector](https://github.com/kaspa-liv
 3. On Umbrel: App Store → ⋯ → Community App Stores → open the **Maker** store →
    install **Kaspa Graph Inspector**. It requires the Rusty Kaspad app.
 
-The first start loads the last 6 hours of blocks (about 216,000) and shows a progress bar.
+The first start loads the last hour of blocks (about 36,000) and shows a progress bar.
 
 ## What the patch changes
 
@@ -47,7 +47,7 @@ opens explorer.kaspa.org if you click it.
 
 In `docker-compose.yml`, service `processing`:
 
-- `HISTORY_HOURS`: hours of history to load and keep (default `6`, use at least `2`). `0` restores
+- `HISTORY_HOURS`: hours of history to load and keep (default `1`). `0` restores
   the upstream behavior: everything since the pruning point, never deleted.
 
 ## Updating

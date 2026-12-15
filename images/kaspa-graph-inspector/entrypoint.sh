@@ -14,7 +14,7 @@ case "${1:-}" in
     exec ./processing \
       --connection-string="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT:-5432}/${POSTGRES_DB}?sslmode=disable" \
       --rpcserver="${KASPAD_HOST}:${KASPAD_GRPC_PORT}" \
-      --history-hours="${HISTORY_HOURS:-6}" \
+      --history-hours="${HISTORY_HOURS:-1}" \
       --logdir=/tmp/kgi-logs \
       ${KGI_NETWORK_ARGS:-}
     ;;
