@@ -701,7 +701,7 @@ index eb13399..cd8c7e8 100644
 +.bd-track { background: var(--chart-grid); border-radius: 9999px; height: 6px; overflow: hidden; }
 +.bd-fill { background: linear-gradient(90deg, var(--kaspa-accent), var(--kaspa-primary)); height: 100%; border-radius: 9999px; }
 diff --git a/bridge/static/index.html b/bridge/static/index.html
-index 716593d..f5da193 100644
+index 716593d..ccda744 100644
 --- a/bridge/static/index.html
 +++ b/bridge/static/index.html
 @@ -3,6 +3,15 @@
@@ -735,7 +735,70 @@ index 716593d..f5da193 100644
            <div class="flex items-center gap-2 sm:gap-3">
              <div class="bg-surface-2 border border-card px-2 py-1.5 sm:px-4 sm:py-2 rounded-lg text-xs sm:text-sm">
                <div class="text-[10px] sm:text-xs text-gray-400">Server Time</div>
-@@ -139,7 +156,8 @@
+@@ -83,8 +100,8 @@
+   </nav>
+ 
+   <div class="container mx-auto px-4 py-8">
+-    <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start mb-8">
+-      <div class="xl:col-span-6 space-y-6">
++    <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start xl:items-stretch mb-8">
++      <div class="xl:col-span-6 flex flex-col gap-6 min-w-0">
+         <div class="bg-surface-1 rounded-lg p-6 border border-card">
+           <div class="flex items-center justify-between gap-4 mb-4">
+             <h3 class="text-lg font-semibold kaspa-primary">Status</h3>
+@@ -111,7 +128,7 @@
+           </div>
+         </div>
+ 
+-        <div class="bg-surface-1 rounded-lg p-6 border border-card">
++        <div class="bg-surface-1 rounded-lg p-6 border border-card flex flex-col xl:flex-1 min-h-0">
+         <div class="flex items-center justify-between gap-4 mb-4">
+           <h3 class="text-lg font-semibold kaspa-primary">Metrics</h3>
+           <button type="button" class="bg-surface-2 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary flex items-center gap-2" data-collapsible-toggle="metrics" aria-expanded="true">
+@@ -132,14 +149,48 @@
+           <div id="walletSummary" class="mt-3 hidden bg-surface-2 border border-card rounded-lg px-4 py-3"></div>
+         </div>
+ 
+-        <div class="text-sm text-gray-300 space-y-2" data-collapsible-body="metrics">
+-          <div>Prometheus endpoint: <a class="kaspa-primary" href="metrics" target="_blank">metrics</a></div>
+-          <div>JSON stats endpoint: <code class="text-white">/api/stats</code></div>
++        <div data-collapsible-body="metrics" class="flex flex-col xl:flex-1 min-h-0">
++          <div class="mt-5 flex flex-col xl:flex-1 min-h-0">
++            <div class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3 mb-3">
++              <div class="min-w-0">
++                <div class="text-gray-400 text-sm">KAS Market</div>
++                <div class="flex items-baseline gap-3 flex-wrap">
++                  <span id="marketPrice" class="text-2xl font-semibold text-white tabular-nums">-</span>
++                  <span id="marketChange" class="text-sm font-semibold tabular-nums"></span>
++                </div>
++              </div>
++              <div class="flex items-center gap-2">
++                <button type="button" data-market-range="1" class="bg-surface-2 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">1D</button>
++                <button type="button" data-market-range="7" class="bg-surface-2 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">7D</button>
++                <button type="button" data-market-range="30" class="bg-surface-2 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">30D</button>
++              </div>
++            </div>
++            <div class="grid grid-cols-2 gap-3 mb-3 text-sm">
++              <div class="bg-surface-2 border border-card rounded-lg px-3 py-2">
++                <div class="text-xs text-gray-400">Low</div>
++                <div id="marketLow" class="text-white font-semibold tabular-nums">-</div>
++              </div>
++              <div class="bg-surface-2 border border-card rounded-lg px-3 py-2">
++                <div class="text-xs text-gray-400">High</div>
++                <div id="marketHigh" class="text-white font-semibold tabular-nums">-</div>
++              </div>
++            </div>
++            <div id="marketChartWrap" class="relative w-full xl:flex-1" style="min-height:220px">
++              <div id="marketChart" class="absolute inset-0"></div>
++              <div id="marketTooltip" class="hidden absolute pointer-events-none bg-surface-2 border border-card rounded-lg px-3 py-1.5 text-xs whitespace-nowrap" style="z-index:2"></div>
++            </div>
++            <div id="marketSource" class="mt-2 text-xs text-gray-500">Price data: CoinGecko</div>
++          </div>
++          <div class="mt-5 text-sm text-gray-300 space-y-2">
++            <div>Prometheus endpoint: <a class="kaspa-primary" href="metrics" target="_blank">metrics</a></div>
++            <div>JSON stats endpoint: <code class="text-white">/api/stats</code></div>
++          </div>
+         </div>
        </div>
        </div>
  
@@ -745,12 +808,12 @@ index 716593d..f5da193 100644
          <div class="flex items-center justify-between gap-4 mb-4">
            <h3 class="text-lg font-semibold kaspa-primary">Blocks Mined</h3>
            <div class="flex items-center gap-3">
-@@ -161,8 +179,91 @@
+@@ -161,8 +212,91 @@
            </div>
          </div>
        </div>
 +
-+      <div class="bg-surface-2 rounded-lg p-6 border border-card">
++      <div class="bg-surface-2 rounded-lg p-6 border border-card flex flex-col xl:flex-1 min-h-0">
 +        <div class="flex items-center justify-between gap-4 mb-4">
 +          <div class="min-w-0">
 +            <h3 class="text-lg font-semibold kaspa-primary">Best Difficulty</h3>
@@ -761,7 +824,7 @@ index 716593d..f5da193 100644
 +            <span data-collapsible-label="bestDiff">Collapse</span>
 +          </button>
 +        </div>
-+        <div data-collapsible-body="bestDiff">
++        <div data-collapsible-body="bestDiff" class="flex flex-col xl:flex-1 min-h-0">
 +          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-3 text-sm">
 +            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2 min-w-0">
 +              <div class="text-xs text-gray-400">Best this round</div>
@@ -781,8 +844,8 @@ index 716593d..f5da193 100644
 +            </div>
 +          </div>
 +          <div class="bd-track mb-4" title="Best share difficulty as a share of the network difficulty (100% = a block)"><div id="bestDiffBar" class="bd-fill" style="width:0%"></div></div>
-+          <div class="relative">
-+            <div id="bestDiffChart" class="w-full" style="min-height:200px"></div>
++          <div id="bestDiffChartWrap" class="relative w-full xl:flex-1" style="min-height:200px">
++            <div id="bestDiffChart" class="absolute inset-0"></div>
 +            <div id="bestDiffTooltip" class="hidden absolute pointer-events-none bg-surface-1 border border-card rounded-lg px-3 py-1.5 text-xs whitespace-nowrap"></div>
 +          </div>
 +          <div class="mt-4">
@@ -837,31 +900,33 @@ index 716593d..f5da193 100644
      <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8 xl:col-span-12">
          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
            <h3 class="text-lg font-semibold kaspa-primary">Recent Blocks</h3>
-@@ -287,6 +388,9 @@
+@@ -287,6 +421,10 @@
    </div>
  
    <script src="static/js/dashboard.js"></script>
 +  <script src="static/js/hashrate-chart.js"></script>
 +  <script src="static/js/best-difficulty.js"></script>
++  <script src="static/js/market-chart.js"></script>
 +  <script src="static/js/theme.js"></script>
  
    <div id="toast" class="hidden fixed right-4 top-4 z-50 bg-surface-1 border border-card px-4 py-2 rounded-lg text-sm text-white"></div>
  </body>
 diff --git a/bridge/static/js/best-difficulty.js b/bridge/static/js/best-difficulty.js
 new file mode 100644
-index 0000000..42ac938
+index 0000000..0a67f04
 --- /dev/null
 +++ b/bridge/static/js/best-difficulty.js
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,263 @@
 +// Best Difficulty panel: the highest share difficulty reached this round
 +// (since the last block this bridge found), compared with the network
 +// difficulty. A share at or above the network difficulty is a block.
 +// Data comes from /api/best_difficulty.
 +(function initBestDifficulty() {
 +  const FETCH_EVERY_MS = 15000;
-+  const HEIGHT = 200;
++  const MIN_HEIGHT = 200;
 +
 +  const chartEl = document.getElementById('bestDiffChart');
++  const wrapEl = document.getElementById('bestDiffChartWrap') || chartEl;
 +  const tipEl = document.getElementById('bestDiffTooltip');
 +  if (!chartEl) return;
 +
@@ -948,13 +1013,15 @@ index 0000000..42ac938
 +  }
 +
 +  function renderChart() {
-+    const width = chartEl.clientWidth;
++    const width = wrapEl.clientWidth;
 +    if (!width) return;
++    // The panel stretches to line up with the Metrics panel; the chart takes the spare height
++    const HEIGHT = Math.max(MIN_HEIGHT, wrapEl.clientHeight);
 +    const prog = (data && Array.isArray(data.progression)) ? data.progression.filter((p) => Array.isArray(p) && p[1] > 0) : [];
 +    const net = networkDiff();
 +    if (!prog.length) {
 +      layout = null;
-+      chartEl.innerHTML = `<div class="flex items-center justify-center text-sm text-gray-400 text-center px-4" style="height:${HEIGHT}px">
++      chartEl.innerHTML = `<div class="flex items-center justify-center h-full text-sm text-gray-400 text-center px-4">
 +        No shares yet this round. The chart starts with the first accepted share.</div>`;
 +      return;
 +    }
@@ -1028,7 +1095,7 @@ index 0000000..42ac938
 +
 +  function onMove(evt) {
 +    if (!layout || !tipEl) return;
-+    const rect = chartEl.getBoundingClientRect();
++    const rect = wrapEl.getBoundingClientRect();
 +    const px = evt.clientX - rect.left;
 +    let best = null;
 +    let bestDist = Infinity;
@@ -1074,7 +1141,7 @@ index 0000000..42ac938
 +    } catch (e) {
 +      lastFetch = Date.now();
 +      layout = null;
-+      chartEl.innerHTML = `<div class="flex items-center justify-center text-sm text-gray-400" style="height:${HEIGHT}px">Best difficulty unavailable (${esc(e.message || e)}).</div>`;
++      chartEl.innerHTML = `<div class="flex items-center justify-center h-full text-sm text-gray-400">Best difficulty unavailable (${esc(e.message || e)}).</div>`;
 +    } finally {
 +      inflight = false;
 +    }
@@ -1086,13 +1153,18 @@ index 0000000..42ac938
 +  chartEl.addEventListener('touchmove', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
 +  chartEl.addEventListener('touchend', onLeave);
 +
++  // Redraw when the panel changes size (window resize, the Metrics panel
++  // beside it growing, or the panel being expanded again).
 +  let resizeTimer;
-+  window.addEventListener('resize', () => {
++  const scheduleRender = () => {
 +    clearTimeout(resizeTimer);
-+    resizeTimer = setTimeout(() => { if (data) renderChart(); }, 150);
-+  });
-+  const toggle = document.querySelector('[data-collapsible-toggle="bestDiff"]');
-+  if (toggle) toggle.addEventListener('click', () => setTimeout(() => { if (data) renderChart(); }, 60));
++    resizeTimer = setTimeout(() => { if (data) renderChart(); }, 100);
++  };
++  if (typeof ResizeObserver === 'function') {
++    new ResizeObserver(scheduleRender).observe(wrapEl);
++  } else {
++    window.addEventListener('resize', scheduleRender);
++  }
 +
 +  // Refetch every 15 s or right away when the wallet search changes; keep the
 +  // round timer and network line current in between.
@@ -1525,6 +1597,282 @@ index 0000000..40d3506
 +  setInterval(() => { if (!document.hidden) load(false); }, 2000);
 +  paintRangeButtons();
 +  load(true);
++})();
+diff --git a/bridge/static/js/market-chart.js b/bridge/static/js/market-chart.js
+new file mode 100644
+index 0000000..26242a3
+--- /dev/null
++++ b/bridge/static/js/market-chart.js
+@@ -0,0 +1,270 @@
++// KAS Market chart in the Metrics panel: KAS/USD price over 1D / 7D / 30D.
++// Fetched by the browser from CoinGecko's free keyless API (no wallet data is
++// sent). Each range is cached in this browser to stay well inside the free
++// rate limit, and the last good data is shown if a refresh fails.
++(function initMarketChart() {
++  const RANGE_KEY = 'ks_bridge_market_range_v1';
++  const CACHE_PREFIX = 'ks_bridge_market_cache_v1_';
++  const RANGES = { '1': '1D', '7': '7D', '30': '30D' };
++  // How long a cached range stays fresh
++  const TTL_MS = { '1': 5 * 60e3, '7': 30 * 60e3, '30': 60 * 60e3 };
++
++  const wrap = document.getElementById('marketChartWrap');
++  const chartEl = document.getElementById('marketChart');
++  const tipEl = document.getElementById('marketTooltip');
++  const rangeBtns = Array.from(document.querySelectorAll('[data-market-range]'));
++  if (!wrap || !chartEl) return;
++
++  let days = '7';
++  try {
++    const saved = localStorage.getItem(RANGE_KEY);
++    if (saved && RANGES[saved]) days = saved;
++  } catch { /* ignore */ }
++
++  let points = [];      // [[ms, usd], ...]
++  let fetchedAt = 0;
++  let stale = false;
++  let inflight = false;
++  let layout = null;
++
++  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
++
++  function fmtUsd(v) {
++    if (!Number.isFinite(v)) return '-';
++    const digits = v < 0.01 ? 6 : (v < 1 ? 4 : 2);
++    return v.toLocaleString(undefined, { style: 'currency', currency: 'USD', minimumFractionDigits: digits, maximumFractionDigits: digits });
++  }
++
++  function setText(id, text) {
++    const el = document.getElementById(id);
++    if (el) el.textContent = text;
++  }
++
++  function paintRangeButtons() {
++    for (const btn of rangeBtns) {
++      const active = btn.getAttribute('data-market-range') === days;
++      btn.classList.toggle('bg-kaspa-primary', active);
++      btn.classList.toggle('bg-surface-2', !active);
++    }
++  }
++
++  function readCache(d) {
++    try {
++      const raw = localStorage.getItem(CACHE_PREFIX + d);
++      if (!raw) return null;
++      const c = JSON.parse(raw);
++      return c && Array.isArray(c.prices) ? c : null;
++    } catch { return null; }
++  }
++
++  function writeCache(d, prices) {
++    try { localStorage.setItem(CACHE_PREFIX + d, JSON.stringify({ t: Date.now(), prices })); } catch { /* ignore */ }
++  }
++
++  function renderSummary() {
++    const changeEl = document.getElementById('marketChange');
++    if (!points.length) {
++      setText('marketPrice', '-');
++      setText('marketLow', '-');
++      setText('marketHigh', '-');
++      if (changeEl) changeEl.textContent = '';
++      return;
++    }
++    const values = points.map((p) => p[1]);
++    const first = values[0];
++    const last = values[values.length - 1];
++    setText('marketPrice', fmtUsd(last));
++    setText('marketLow', fmtUsd(Math.min(...values)));
++    setText('marketHigh', fmtUsd(Math.max(...values)));
++    if (changeEl) {
++      const pct = first > 0 ? ((last - first) / first) * 100 : 0;
++      changeEl.textContent = `${pct >= 0 ? '▲' : '▼'} ${Math.abs(pct).toFixed(2)}% (${RANGES[days]})`;
++      changeEl.style.color = pct >= 0 ? 'var(--good)' : 'var(--bad)';
++    }
++    const when = fetchedAt ? new Date(fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
++    setText('marketSource', `Price data: CoinGecko${when ? ` · updated ${when}` : ''}${stale ? ' · showing saved data, refresh failed' : ''}`);
++  }
++
++  function renderChart() {
++    const width = wrap.clientWidth;
++    const height = Math.max(200, wrap.clientHeight);
++    if (!width) return;
++    if (points.length < 2) {
++      layout = null;
++      chartEl.innerHTML = `<div class="flex items-center justify-center h-full text-sm text-gray-400 text-center px-4">${inflight ? 'Loading price history…' : 'Price history unavailable right now.'}</div>`;
++      return;
++    }
++
++    const pad = { l: 70, r: 10, t: 10, b: 26 };
++    const innerW = Math.max(10, width - pad.l - pad.r);
++    const innerH = Math.max(10, height - pad.t - pad.b);
++    const values = points.map((p) => p[1]);
++    let lo = Math.min(...values);
++    let hi = Math.max(...values);
++    const padV = (hi - lo) * 0.08 || hi * 0.02 || 0.0001;
++    lo = Math.max(0, lo - padV);
++    hi += padV;
++    const t0 = points[0][0];
++    const t1 = Math.max(points[points.length - 1][0], t0 + 1);
++    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * innerW;
++    const y = (v) => pad.t + innerH - ((v - lo) / (hi - lo)) * innerH;
++
++    const up = values[values.length - 1] >= values[0];
++    const lineColor = up ? 'var(--good)' : 'var(--bad)';
++    const linePts = points.map((p) => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`);
++    const line = `M${linePts.join(' L')}`;
++    const area = `${line} L${x(t1).toFixed(1)},${(pad.t + innerH).toFixed(1)} L${x(t0).toFixed(1)},${(pad.t + innerH).toFixed(1)} Z`;
++
++    let grid = '';
++    const rows = innerH > 260 ? 6 : 4;
++    for (let i = 0; i <= rows; i++) {
++      const v = lo + ((hi - lo) / rows) * i;
++      const yy = y(v).toFixed(1);
++      grid += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yy}" y2="${yy}" style="stroke:var(--chart-grid)" stroke-width="1"/>`;
++      grid += `<text x="${pad.l - 8}" y="${yy}" text-anchor="end" dominant-baseline="middle" style="fill:var(--text-dim)" font-size="11">${fmtUsd(v)}</text>`;
++    }
++    const ticks = Math.max(2, Math.min(6, Math.floor(innerW / 110)));
++    for (let i = 0; i <= ticks; i++) {
++      const t = t0 + ((t1 - t0) / ticks) * i;
++      const anchor = i === 0 ? 'start' : (i === ticks ? 'end' : 'middle');
++      const d = new Date(t);
++      const label = days === '1'
++        ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
++        : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
++      grid += `<text x="${x(t).toFixed(1)}" y="${height - 6}" text-anchor="${anchor}" style="fill:var(--text-dim)" font-size="11">${label}</text>`;
++    }
++
++    chartEl.innerHTML = `
++      <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="display:block">
++        <defs>
++          <linearGradient id="marketFill" x1="0" y1="0" x2="0" y2="1">
++            <stop offset="0%" style="stop-color:${lineColor}" stop-opacity="0.28"/>
++            <stop offset="100%" style="stop-color:${lineColor}" stop-opacity="0.02"/>
++          </linearGradient>
++        </defs>
++        ${grid}
++        <path d="${area}" fill="url(#marketFill)"/>
++        <path d="${line}" fill="none" style="stroke:${lineColor}" stroke-width="2" stroke-linejoin="round"/>
++        <line id="marketCursor" x1="0" x2="0" y1="${pad.t}" y2="${pad.t + innerH}" style="stroke:var(--text-dim)" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
++        <circle id="marketDot" r="4" style="fill:${lineColor}" visibility="hidden"/>
++      </svg>`;
++    layout = { x, y, pad, innerW, t0, t1, width };
++  }
++
++  function render() {
++    renderSummary();
++    renderChart();
++  }
++
++  function onMove(evt) {
++    if (!layout || points.length < 2 || !tipEl) return;
++    const rect = wrap.getBoundingClientRect();
++    const px = evt.clientX - rect.left;
++    if (px < layout.pad.l || px > layout.width - layout.pad.r) { onLeave(); return; }
++    const t = layout.t0 + ((px - layout.pad.l) / layout.innerW) * (layout.t1 - layout.t0);
++    // points are time-ordered: binary search for the nearest
++    let a = 0;
++    let b = points.length - 1;
++    while (b - a > 1) {
++      const m = (a + b) >> 1;
++      if (points[m][0] < t) a = m; else b = m;
++    }
++    const best = Math.abs(points[a][0] - t) <= Math.abs(points[b][0] - t) ? points[a] : points[b];
++    const cx = layout.x(best[0]);
++    const cy = layout.y(best[1]);
++    const cursor = document.getElementById('marketCursor');
++    const dot = document.getElementById('marketDot');
++    if (cursor) { cursor.setAttribute('x1', cx); cursor.setAttribute('x2', cx); cursor.setAttribute('visibility', 'visible'); }
++    if (dot) { dot.setAttribute('cx', cx); dot.setAttribute('cy', cy); dot.setAttribute('visibility', 'visible'); }
++    const d = new Date(best[0]);
++    tipEl.innerHTML = `<div class="font-semibold text-white tabular-nums">${esc(fmtUsd(best[1]))}</div>
++      <div class="text-gray-400">${esc(d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))}</div>`;
++    tipEl.classList.remove('hidden');
++    const tipW = tipEl.offsetWidth;
++    tipEl.style.left = `${Math.min(Math.max(cx - tipW / 2, 0), rect.width - tipW)}px`;
++    tipEl.style.top = `${Math.max(cy - 58, 0)}px`;
++  }
++
++  function onLeave() {
++    if (tipEl) tipEl.classList.add('hidden');
++    for (const id of ['marketCursor', 'marketDot']) {
++      const el = document.getElementById(id);
++      if (el) el.setAttribute('visibility', 'hidden');
++    }
++  }
++
++  async function load(force) {
++    const d = days;
++    const cached = readCache(d);
++    const fresh = cached && (Date.now() - cached.t) < TTL_MS[d];
++    if (cached) {
++      points = cached.prices;
++      fetchedAt = cached.t;
++      stale = false;
++      render();
++    }
++    if ((fresh && !force) || inflight) return;
++    inflight = true;
++    if (!cached) render();
++    try {
++      const ctrl = new AbortController();
++      const timer = setTimeout(() => ctrl.abort(), 12000);
++      const res = await fetch(`https://api.coingecko.com/api/v3/coins/kaspa/market_chart?vs_currency=usd&days=${d}`,
++        { cache: 'no-store', signal: ctrl.signal });
++      clearTimeout(timer);
++      if (!res.ok) throw new Error(`HTTP ${res.status}`);
++      const body = await res.json();
++      const prices = (Array.isArray(body && body.prices) ? body.prices : [])
++        .filter((p) => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]) && p[1] > 0)
++        .map((p) => [p[0], p[1]]);
++      if (prices.length < 2) throw new Error('no data');
++      writeCache(d, prices);
++      if (d === days) {
++        points = prices;
++        fetchedAt = Date.now();
++        stale = false;
++      }
++    } catch {
++      if (d === days) stale = points.length > 0;
++    } finally {
++      inflight = false;
++      if (d === days) render();
++    }
++  }
++
++  for (const btn of rangeBtns) {
++    btn.addEventListener('click', () => {
++      const next = btn.getAttribute('data-market-range');
++      if (!RANGES[next] || next === days) return;
++      days = next;
++      try { localStorage.setItem(RANGE_KEY, days); } catch { /* ignore */ }
++      points = [];
++      paintRangeButtons();
++      load(false);
++    });
++  }
++
++  wrap.addEventListener('mousemove', onMove);
++  wrap.addEventListener('mouseleave', onLeave);
++  wrap.addEventListener('touchstart', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  wrap.addEventListener('touchmove', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  wrap.addEventListener('touchend', onLeave);
++
++  // Redraw when the panel changes size (window resize, the column beside it
++  // growing, or the panel being expanded again).
++  let resizeTimer;
++  const scheduleRender = () => {
++    clearTimeout(resizeTimer);
++    resizeTimer = setTimeout(renderChart, 100);
++  };
++  if (typeof ResizeObserver === 'function') {
++    new ResizeObserver(scheduleRender).observe(wrap);
++  } else {
++    window.addEventListener('resize', scheduleRender);
++  }
++
++  // Refresh when the cached data for the current range goes stale.
++  setInterval(() => { if (!document.hidden) load(false); }, 60000);
++  paintRangeButtons();
++  load(false);
 +})();
 diff --git a/bridge/static/js/theme.js b/bridge/static/js/theme.js
 new file mode 100644
