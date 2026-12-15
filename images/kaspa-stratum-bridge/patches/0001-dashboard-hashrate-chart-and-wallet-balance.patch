@@ -309,11 +309,47 @@ index 5e330d6..e2d9f0b 100644
 +    );
 +    send_response(stream, response).await
 +}
+diff --git a/bridge/static/css/site.css b/bridge/static/css/site.css
+index eb13399..3ace901 100644
+--- a/bridge/static/css/site.css
++++ b/bridge/static/css/site.css
+@@ -250,3 +250,23 @@ pre#raw {
+ ::-webkit-scrollbar-track { background: var(--bg-1); }
+ ::-webkit-scrollbar-thumb { background: var(--kaspa-primary); border-radius: 4px; }
+ ::-webkit-scrollbar-thumb:hover { background: var(--kaspa-accent); }
++
++/* ---- Same dark look on every OS and browser ----
++   Without these, Windows draws dropdown lists, scrollbars, date pickers and
++   autofilled inputs in light system colors, while macOS styles them differently. */
++:root { color-scheme: dark; }
++html {
++  background-color: var(--bg-gradient-start);
++  scrollbar-color: var(--kaspa-primary) var(--bg-1);
++}
++body { -moz-osx-font-smoothing: grayscale; }
++select, input, textarea, button { color-scheme: dark; font-family: inherit; }
++select option, select optgroup { background-color: #141c26; color: #e8f4f0; }
++input:-webkit-autofill,
++input:-webkit-autofill:hover,
++input:-webkit-autofill:focus {
++  -webkit-text-fill-color: #ffffff;
++  -webkit-box-shadow: 0 0 0 1000px #141c26 inset;
++  caret-color: #ffffff;
++  transition: background-color 9999s ease-out 0s;
++}
 diff --git a/bridge/static/index.html b/bridge/static/index.html
-index 716593d..814df9d 100644
+index 716593d..0359266 100644
 --- a/bridge/static/index.html
 +++ b/bridge/static/index.html
-@@ -163,6 +163,45 @@
+@@ -3,6 +3,7 @@
+ <head>
+   <meta charset="utf-8" />
+   <meta name="viewport" content="width=device-width, initial-scale=1" />
++  <meta name="color-scheme" content="dark" />
+   <title>RK-Stratum</title>
+   <script src="https://cdn.tailwindcss.com"></script>
+   <link rel="preconnect" href="https://fonts.googleapis.com">
+@@ -163,6 +164,45 @@
        </div>
      </div>
  
@@ -359,7 +395,7 @@ index 716593d..814df9d 100644
      <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8 xl:col-span-12">
          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
            <h3 class="text-lg font-semibold kaspa-primary">Recent Blocks</h3>
-@@ -287,6 +326,7 @@
+@@ -287,6 +327,7 @@
    </div>
  
    <script src="static/js/dashboard.js"></script>
@@ -368,10 +404,10 @@ index 716593d..814df9d 100644
    <div id="toast" class="hidden fixed right-4 top-4 z-50 bg-surface-1 border border-card px-4 py-2 rounded-lg text-sm text-white"></div>
  </body>
 diff --git a/bridge/static/js/dashboard.js b/bridge/static/js/dashboard.js
-index 1f29c31..fe114e5 100644
+index 1f29c31..0301f69 100644
 --- a/bridge/static/js/dashboard.js
 +++ b/bridge/static/js/dashboard.js
-@@ -638,6 +638,77 @@ function getWalletFilterFromStorage() {
+@@ -638,6 +638,140 @@ function getWalletFilterFromStorage() {
    }
  }
  
@@ -402,7 +438,8 @@ index 1f29c31..fe114e5 100644
 +    const checked = new Date((Number(st.data.checkedAt) || 0) * 1000).toLocaleTimeString();
 +    return `<div class="text-xs text-gray-400">Balance</div>
 +      <div class="text-2xl font-semibold text-white tabular-nums break-all">${formatKasString(st.data.balanceKas)} <span class="text-base kaspa-primary">KAS</span></div>
-+      <div class="text-xs text-gray-500">From your Kaspa node · checked ${escapeHtmlAttr(checked)}</div>`;
++      ${walletUsdHtml(st.data.balanceKas)}
++      <div class="text-xs text-gray-500">Balance from your Kaspa node · checked ${escapeHtmlAttr(checked)}</div>`;
 +  }
 +  if (st.address === address && st.error) {
 +    return `<div class="text-xs text-gray-400">Balance</div>
@@ -412,6 +449,67 @@ index 1f29c31..fe114e5 100644
 +    <div class="text-sm text-gray-400">Checking balance…</div>`;
 +}
 +
++// ---- KAS price in USD (fetched by the browser; nothing about the wallet is sent) ----
++const PRICE_REFRESH_MS = 60000;
++const kasPriceState = { usd: null, source: '', fetchedAt: 0, inflight: false, error: '' };
++const KAS_PRICE_SOURCES = [
++  {
++    name: 'api.kaspa.org',
++    url: 'https://api.kaspa.org/info/price',
++    pick: (j) => Number(j && j.price),
++  },
++  {
++    name: 'CoinGecko',
++    url: 'https://api.coingecko.com/api/v3/simple/price?ids=kaspa&vs_currencies=usd',
++    pick: (j) => Number(j && j.kaspa && j.kaspa.usd),
++  },
++];
++
++async function ensureKasPrice(force = false) {
++  const st = kasPriceState;
++  if (st.inflight || (!force && st.fetchedAt && (Date.now() - st.fetchedAt) < PRICE_REFRESH_MS)) return;
++  st.inflight = true;
++  try {
++    for (const src of KAS_PRICE_SOURCES) {
++      try {
++        const ctrl = new AbortController();
++        const timer = setTimeout(() => ctrl.abort(), 8000);
++        const res = await fetch(src.url, { cache: 'no-store', signal: ctrl.signal });
++        clearTimeout(timer);
++        if (!res.ok) continue;
++        const usd = src.pick(await res.json());
++        if (Number.isFinite(usd) && usd > 0) {
++          st.usd = usd; st.source = src.name; st.error = '';
++          return;
++        }
++      } catch { /* try the next source */ }
++    }
++    st.error = 'USD price unavailable';
++  } finally {
++    st.fetchedAt = Date.now();
++    st.inflight = false;
++    const f = getWalletFilter();
++    if (isFullKaspaAddress(f)) paintWalletBalance(f);
++  }
++}
++
++function formatUsd(value) {
++  const opts = { style: 'currency', currency: 'USD' };
++  if (Math.abs(value) < 1) opts.maximumFractionDigits = 4;
++  return value.toLocaleString(undefined, opts);
++}
++
++function walletUsdHtml(balanceKas) {
++  const st = kasPriceState;
++  const kas = Number(balanceKas);
++  if (st.usd && Number.isFinite(kas)) {
++    return `<div class="text-lg font-semibold text-gray-300 tabular-nums">≈ ${formatUsd(kas * st.usd)}</div>
++      <div class="text-xs text-gray-500">at ${formatUsd(st.usd)} per KAS · ${escapeHtmlAttr(st.source)}</div>`;
++  }
++  if (st.error) return `<div class="text-xs text-gray-500">${escapeHtmlAttr(st.error)}</div>`;
++  return `<div class="text-xs text-gray-500">Getting USD price…</div>`;
++}
++
 +function paintWalletBalance(address) {
 +  const el = document.getElementById('walletBalance');
 +  if (el) el.innerHTML = walletBalanceHtml(address);
@@ -419,6 +517,7 @@ index 1f29c31..fe114e5 100644
 +
 +async function ensureWalletBalance(address, force = false) {
 +  if (!isFullKaspaAddress(address)) return;
++  ensureKasPrice();
 +  const st = walletBalanceState;
 +  const fresh = st.address === address && (Date.now() - st.fetchedAt) < BALANCE_REFRESH_MS;
 +  if (st.inflight || (fresh && !force)) return;
@@ -449,7 +548,7 @@ index 1f29c31..fe114e5 100644
  function renderWalletSummary(stats, filter) {
    const el = document.getElementById('walletSummary');
    if (!el) return;
-@@ -661,6 +732,7 @@ function renderWalletSummary(stats, filter) {
+@@ -661,6 +795,7 @@ function renderWalletSummary(stats, filter) {
  
    el.classList.remove('hidden');
    el.innerHTML = `
@@ -457,7 +556,7 @@ index 1f29c31..fe114e5 100644
      <div class="flex items-start justify-between gap-4">
        <div class="min-w-0">
          <div class="text-xs text-gray-400">Wallet</div>
-@@ -689,6 +761,7 @@ function renderWalletSummary(stats, filter) {
+@@ -689,6 +824,7 @@ function renderWalletSummary(stats, filter) {
        </div>
      </div>
    `;
@@ -465,7 +564,7 @@ index 1f29c31..fe114e5 100644
  }
  
  const COLLAPSE_KEY = 'ks_bridge_collapsed_sections_v1';
-@@ -1303,6 +1376,7 @@ document.getElementById('refreshBtn').addEventListener('click', refresh);
+@@ -1303,6 +1439,7 @@ document.getElementById('refreshBtn').addEventListener('click', refresh);
      const v = normalizeWalletFilter(input?.value);
      setWalletFilter(v);
      refresh();
