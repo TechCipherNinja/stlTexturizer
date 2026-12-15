@@ -2,7 +2,7 @@ manifestVersion: 1
 id: maker-kaspa-graph-inspector
 category: crypto
 name: Kaspa Graph Inspector
-version: "0.1.21-1"
+version: "0.1.21-2"
 tagline: Watch the Kaspa blockDAG live from your own node
 icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-kaspa-graph-inspector/icon.svg
 description: >-
@@ -18,12 +18,11 @@ description: >-
   Pick a Dark, Light or Kaspa theme from the menu at the top. Your browser remembers it.
 
 
-  The last 6 hours of blocks are loaded on first start, which can take from a few minutes
-  to half an hour, and older blocks are deleted automatically (about 1 GB of disk).
+  The last hour of blocks is loaded on first start, which usually takes a few minutes,
+  and older blocks are deleted automatically, so it stays well under 1 GB of disk.
   A progress bar shows how far along it is. Your node must be fully synced first.
 releaseNotes: >-
-  First Umbrel release of Kaspa Graph Inspector 0.1.21, with Dark, Light and Kaspa themes,
-  a sync progress bar and an automatic history limit.
+  Keeps the last hour of blocks instead of 6, for a faster first load and less disk use.
 developer: kaspa-live developers
 website: https://kaspa.org
 dependencies:
