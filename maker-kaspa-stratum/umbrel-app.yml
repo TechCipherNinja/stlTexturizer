@@ -2,7 +2,7 @@ manifestVersion: 1
 id: maker-kaspa-stratum
 category: finance
 name: Kaspa Stratum Bridge
-version: "2.1.0-1"
+version: "2.1.0-2"
 tagline: Solo-mine Kaspa to your own Rusty Kaspad node
 icon: https://getumbrel.github.io/umbrel-apps-gallery/rusty-kaspad/icon.svg
 description: >-
@@ -31,9 +31,10 @@ description: >-
   Open the app to see a hashrate chart, shares and blocks per worker, and look up the
   full balance of any Kaspa address from your own node.
 releaseNotes: >-
-  Adds a Hashrate chart to the dashboard (1H, 6H, 24H and 7D, follows the wallet search)
-  and shows the full balance of a searched kaspa: address, read from your own node.
-  Hashrate history is recorded once a minute and kept for 7 days.
+  Wallet search now shows the USD value of the searched address's balance, using the
+  current KAS price from api.kaspa.org (CoinGecko as a fallback), fetched by your browser.
+  The dashboard now renders dropdowns, scrollbars and inputs in the same dark theme on
+  Windows and macOS.
 developer: Kaspa developers
 website: https://kaspa.org
 dependencies:

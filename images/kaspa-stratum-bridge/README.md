@@ -52,6 +52,11 @@ The image applies `patches/` on top of upstream rusty-kaspa:
   that wallet's workers. API: `/api/hashrate_history?hours=24&wallet=kaspa:...`
 - **Wallet balance:** searching a full `kaspa:` address shows its complete balance,
   read from your Rusty Kaspad node's UTXO index. API: `/api/balance?address=kaspa:...`
+- **USD value:** the balance also shows its value in USD. Your browser fetches the
+  KAS price from api.kaspa.org (CoinGecko as a fallback) once a minute; the wallet
+  address is never sent to either service.
+- **Consistent dark theme:** the page declares `color-scheme: dark`, so dropdowns,
+  scrollbars and inputs look the same on Windows and macOS.
 
 ## Config
 
