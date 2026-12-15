@@ -1,0 +1,67 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      # <app-id>_<service>_1
+      APP_HOST: maker-kaspa-graph-inspector_web_1
+      APP_PORT: 8080
+
+  db:
+    image: postgres:17.3@sha256:0321e2252ebfeecb8bc1a899755084d29bce872953e1a5a3e25ec0860b739098
+    user: "1000:1000"
+    restart: on-failure
+    stop_grace_period: 1m
+    # Everything in here can be reloaded from the node, so favor speed and fewer disk writes
+    command: postgres -c timezone=UTC -c synchronous_commit=off -c shared_buffers=256MB -c max_wal_size=512MB
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-d", "kgi", "-U", "kgi"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - ${APP_DATA_DIR}/data/db:/var/lib/postgresql/data
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+      POSTGRES_DB: kgi
+      POSTGRES_USER: kgi
+      POSTGRES_PASSWORD: kgi
+
+  # Follows the Rusty Kaspad node and stores the block DAG
+  processing:
+    image: ghcr.io/techcipherninja/kaspa-graph-inspector:v0.1.21-1
+    command: processing
+    user: "1000:1000"
+    restart: on-failure
+    depends_on:
+      db:
+        condition: service_healthy
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      # Container of the Rusty Kaspad app from the Umbrel App Store
+      KASPAD_HOST: rusty-kaspad_kaspad_1
+      KASPAD_GRPC_PORT: "16110"
+      # Hours of history to load and keep. A day takes about 1.5 GB.
+      HISTORY_HOURS: "6"
+      POSTGRES_HOST: maker-kaspa-graph-inspector_db_1
+      POSTGRES_DB: kgi
+      POSTGRES_USER: kgi
+      POSTGRES_PASSWORD: kgi
+
+  # Web UI and its API
+  web:
+    image: ghcr.io/techcipherninja/kaspa-graph-inspector:v0.1.21-1
+    command: web
+    user: "1000:1000"
+    restart: on-failure
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: maker-kaspa-graph-inspector_db_1
+      POSTGRES_DB: kgi
+      POSTGRES_USER: kgi
+      POSTGRES_PASSWORD: kgi

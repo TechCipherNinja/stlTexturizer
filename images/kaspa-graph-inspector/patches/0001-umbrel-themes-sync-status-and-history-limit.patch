@@ -1,0 +1,1479 @@
+diff --git a/api/src/api.ts b/api/src/api.ts
+index dd9dbac..5aaac68 100644
+--- a/api/src/api.ts
++++ b/api/src/api.ts
+@@ -27,7 +27,19 @@ if (protocol === "https") {
+ const database = new Database();
+ 
+ const server = express();
+-server.use(cors());
++
++// When WEB_ROOT is set, this server also serves the web UI from there and the API moves to /api.
++// Both then share one origin, so CORS is not needed.
++const webRoot = process.env.WEB_ROOT;
++if (!webRoot) {
++    server.use(cors());
++}
++
++const app = webRoot ? express() : server;
++if (webRoot) {
++    app.use('/api', server);
++    app.use(express.static(webRoot));
++}
+ 
+ server.get('/blocksBetweenHeights', async (request, response) => {
+     if (!request.query.startHeight) {
+@@ -159,6 +171,19 @@ server.get('/blockHashesByIds', async (request, response) =>{
+     }
+ });
+ 
++server.get('/syncStatus', async (request, response) => {
++    try {
++        await database.withClient(async client => {
++            const syncStatus = await database.getSyncStatus(client);
++            response.send(JSON.stringify(syncStatus));
++        });
++        return;
++    } catch (error) {
++        response.status(400).send(`invalid input: ${error}`);
++        return;
++    }
++});
++
+ server.get('/appConfig', async (request, response) => {
+     try {
+         await database.withClient(async client => {
+@@ -179,13 +204,13 @@ if (protocol === "https") {
+             key: fs.readFileSync(key!),
+             cert: fs.readFileSync(cert!),
+         },
+-        server
++        app
+         )
+         .listen(port, () => {
+         console.log(`API server listening on port ${port} using protocol ${protocol}...`);
+         });
+ } else {
+-    server.listen(port, () => {
++    app.listen(port, () => {
+         console.log(`API server listening on port ${port} using protocol ${protocol}...`);
+     });
+ }
+diff --git a/api/src/database.ts b/api/src/database.ts
+index acc4cb7..950b65e 100644
+--- a/api/src/database.ts
++++ b/api/src/database.ts
+@@ -1,5 +1,5 @@
+ import pg from "pg";
+-import {AppConfig, Block, BlockHashById, BlocksAndEdgesAndHeightGroups, Edge, HeightGroup} from "./model";
++import {AppConfig, Block, BlockHashById, BlocksAndEdgesAndHeightGroups, Edge, HeightGroup, SyncStatus} from "./model";
+ import { packageVersion } from "./version.js";
+ 
+ /* database environment. */
+@@ -23,6 +23,10 @@ if (!postgres_database) {
+     process.exit(1);
+ }
+ 
++// Edges are far shorter than this. The limit gives the edges query a range to scan in the
++// indexes instead of everything located above or below the requested heights.
++const maxEdgeLength = 1000;
++
+ export default class Database {
+     private pool: pg.Pool;
+ 
+@@ -34,6 +38,8 @@ export default class Database {
+             port: parseInt(postgres_port),
+             database: postgres_database,
+         });
++        // Without a listener, a lost idle connection (ie. postgres restarting) kills the process
++        this.pool.on('error', error => console.log(`Database connection lost: ${error.message}`));
+     }
+ 
+     withClient = async (func: (client: pg.PoolClient) => Promise<void>) => {
+@@ -103,9 +109,9 @@ export default class Database {
+ 
+     private getEdges = async (client: pg.PoolClient, startHeight: number, endHeight: number): Promise<Edge[]> => {
+         const result = await client.query('SELECT * FROM edges ' +
+-            'WHERE from_height >= $1 AND to_height <= $2 ' +
++            'WHERE from_height BETWEEN $1 AND $2 + $3::bigint AND to_height BETWEEN $1 - $3::bigint AND $2 ' +
+             'ORDER BY to_height',
+-            [startHeight, endHeight]);
++            [startHeight, endHeight, maxEdgeLength]);
+ 
+         return result.rows.map(item => {
+             return {
+@@ -133,7 +139,7 @@ export default class Database {
+ 
+     getMaxHeight = async (client: pg.PoolClient): Promise<number> => {
+         const result = await client.query('SELECT MAX(height) AS max_height FROM blocks');
+-        if (result.rows.length === 0) {
++        if (result.rows.length === 0 || result.rows[0].max_height === null) {
+             return 0;
+         }
+         return parseInt(result.rows[0].max_height);
+@@ -161,14 +167,31 @@ export default class Database {
+     }
+ 
+     getBlockDAAScoreHeight = async (client: pg.PoolClient, daaScore: number): Promise<number> => {
+-      const result = await client.query('SELECT height FROM blocks ' +
+-          'ORDER BY ABS(daa_score-($1)) LIMIT 1', [daaScore]);
++      const result = await client.query('SELECT height FROM (' +
++          '(SELECT height, daa_score FROM blocks WHERE daa_score >= $1::bigint ORDER BY daa_score LIMIT 1) UNION ALL ' +
++          '(SELECT height, daa_score FROM blocks WHERE daa_score < $1::bigint ORDER BY daa_score DESC LIMIT 1)' +
++          ') AS closest ORDER BY ABS(daa_score-$1::bigint) LIMIT 1', [daaScore]);
+       if (result.rows.length === 0) {
+           throw new Error(`DAA scores ${daaScore} do not exist`);
+       }
+       return parseInt(result.rows[0].height);
+     }
+ 
++    getSyncStatus = async (client: pg.PoolClient): Promise<SyncStatus> => {
++        const result = await client.query('SELECT state, done, total, ' +
++            'EXTRACT(EPOCH FROM now() - updated_at) AS age FROM sync_status');
++        if (result.rows.length === 0) {
++            return { state: "connecting", done: 0, total: 0, ageInSeconds: 0 };
++        }
++        const row = result.rows[0];
++        return {
++            state: row.state,
++            done: row.done,
++            total: row.total,
++            ageInSeconds: parseFloat(row.age),
++        };
++    }
++
+     getAppConfig = async (client: pg.PoolClient): Promise<AppConfig> => {
+       const result = await client.query('SELECT * FROM app_config');
+       if (result.rows.length === 0) {
+diff --git a/api/src/model.ts b/api/src/model.ts
+index 4dbdb7e..34945fe 100644
+--- a/api/src/model.ts
++++ b/api/src/model.ts
+@@ -43,4 +43,10 @@ export type AppConfig = {
+     processingVersion: string,
+     network: string,
+     apiVersion: string,
+-}
+\ No newline at end of file
++}
++export type SyncStatus = {
++    state: string,
++    done: number,
++    total: number,
++    ageInSeconds: number,
++};
+diff --git a/processing/database/database.go b/processing/database/database.go
+index 88b4c9a..70ee760 100644
+--- a/processing/database/database.go
++++ b/processing/database/database.go
+@@ -411,6 +411,58 @@ func (db *Database) Clear(databaseTransaction *pg.Tx) error {
+ 	return err
+ }
+ 
++// SetSyncStatus publishes the progress of the processing tier so the web UI can display it.
++// It runs outside of any transaction, so it is visible while a long sync is still uncommitted.
++func (db *Database) SetSyncStatus(state string, done int, total int) {
++	_, err := db.database.Exec("INSERT INTO sync_status (id, state, done, total, updated_at) VALUES (TRUE, ?, ?, ?, now()) "+
++		"ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state, done = EXCLUDED.done, total = EXCLUDED.total, updated_at = EXCLUDED.updated_at",
++		state, done, total)
++	if err != nil {
++		log.Warnf("Could not store the sync status: %s", err)
++	}
++}
++
++// LowestBlockInVirtualSelectedParentChain returns the lowest chain block having at least the given
++// DAA score and timestamp, or a block with an empty hash if there is none
++func (db *Database) LowestBlockInVirtualSelectedParentChain(databaseTransaction *pg.Tx, minDAAScore uint64, minTimestamp int64) (*model.Block, error) {
++	result := new(model.Block)
++	_, err := databaseTransaction.Query(result, "SELECT * FROM blocks WHERE is_in_virtual_selected_parent_chain "+
++		"AND daa_score >= ? AND timestamp >= ? ORDER BY height LIMIT 1", minDAAScore, minTimestamp)
++	if err != nil {
++		return nil, err
++	}
++	return result, nil
++}
++
++// DeleteBlocksBefore deletes everything located below the latest chain block older than `timestamp`.
++// Returns the number of deleted blocks.
++func (db *Database) DeleteBlocksBefore(databaseTransaction *pg.Tx, timestamp int64) (int, error) {
++	var heights []uint64
++	_, err := databaseTransaction.Query(&heights, "SELECT height FROM blocks WHERE is_in_virtual_selected_parent_chain "+
++		"AND timestamp < ? ORDER BY timestamp DESC LIMIT 1", timestamp)
++	if err != nil {
++		return 0, err
++	}
++	if len(heights) == 0 {
++		return 0, nil
++	}
++
++	// Edges crossing the limit are deleted too, so no edge ever points to a deleted block
++	_, err = databaseTransaction.Exec("DELETE FROM edges WHERE to_height < ?", heights[0])
++	if err != nil {
++		return 0, err
++	}
++	_, err = databaseTransaction.Exec("DELETE FROM height_groups WHERE height < ?", heights[0])
++	if err != nil {
++		return 0, err
++	}
++	result, err := databaseTransaction.Exec("DELETE FROM blocks WHERE height < ?", heights[0])
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected(), nil
++}
++
+ func (db *Database) Close() {
+ 	db.Lock()
+ 	defer db.Unlock()
+diff --git a/processing/database/migrations/000008_sync_status_and_history.up.sql b/processing/database/migrations/000008_sync_status_and_history.up.sql
+new file mode 100644
+index 0000000..587114e
+--- /dev/null
++++ b/processing/database/migrations/000008_sync_status_and_history.up.sql
+@@ -0,0 +1,11 @@
++CREATE TABLE sync_status
++(
++    id         BOOLEAN     PRIMARY KEY DEFAULT TRUE,
++    state      TEXT        NOT NULL,
++    done       INT         NOT NULL,
++    total      INT         NOT NULL,
++    updated_at TIMESTAMPTZ NOT NULL,
++    CONSTRAINT sync_status_unique_row CHECK (id)
++);
++CREATE INDEX blocks_daa_score_idx ON blocks(daa_score);
++CREATE INDEX blocks_chain_timestamp_idx ON blocks(timestamp) WHERE is_in_virtual_selected_parent_chain;
+diff --git a/processing/infrastructure/config/config.go b/processing/infrastructure/config/config.go
+index 95c196f..30e0640 100644
+--- a/processing/infrastructure/config/config.go
++++ b/processing/infrastructure/config/config.go
+@@ -41,6 +41,7 @@ type Flags struct {
+ 	ClearDB                  bool     `long:"clear-db" description:"Clear the PostgrSQL database and sync from scratch"`
+ 	LogLevel                 string   `short:"d" long:"loglevel" description:"Logging level for all subsystems {trace, debug, info, warn, error, critical} -- You may also specify <subsystem>=<level>,<subsystem2>=<level>,... to set the log level for individual subsystems -- Use show to list available subsystems"`
+ 	RPCServer                string   `short:"s" long:"rpcserver" description:"RPC server to connect to"`
++	HistoryHours             float64  `long:"history-hours" description:"Hours of DAG history to load and keep in the database. Older blocks are deleted. 0 loads everything since the pruning point and never deletes."`
+ 	NetSuffix                int   	 `long:"netsuffix" description:"Testnet network suffix number"`
+ 	kaspaConfigPackage.NetworkFlags
+ }
+@@ -119,6 +120,10 @@ func LoadConfig() (*Config, error) {
+ 		return nil, errors.Errorf("--connection-string is required.")
+ 	}
+ 
++	if cfg.HistoryHours < 0 {
++		return nil, errors.Errorf("--history-hours can not be negative")
++	}
++
+ 	err = cfg.ResolveNetwork(parser)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/processing/infrastructure/logging/logging.go b/processing/infrastructure/logging/logging.go
+index 1653fe5..e30cb28 100644
+--- a/processing/infrastructure/logging/logging.go
++++ b/processing/infrastructure/logging/logging.go
+@@ -15,8 +15,8 @@ var (
+ // InitLog attaches log file and error log file to the backend log.
+ func InitLog(logFile, errLogFile string) {
+ 
+-	// 280 MB (MB=1000^2 bytes)
+-	err := logger.BackendLog.AddLogFileWithCustomRotator(logFile, logger.LevelTrace, 1000*280, 64)
++	// 10 MB (MB=1000^2 bytes), 3 rotations: keep the logs small on a home server
++	err := logger.BackendLog.AddLogFileWithCustomRotator(logFile, logger.LevelInfo, 1000*10, 3)
+ 	if err != nil {
+ 		_, _ = fmt.Fprintf(os.Stderr, "Error adding log file %s as log rotator for level %s: %s", logFile, logger.LevelTrace, err)
+ 		os.Exit(1)
+@@ -32,7 +32,7 @@ func InitLog(logFile, errLogFile string) {
+ }
+ 
+ func UpdateLogLevels() {
+-	logger.SetLogLevels(logger.LevelDebug)
++	logger.SetLogLevels(logger.LevelInfo)
+ }
+ 
+ func Logger() *logger.Logger {
+diff --git a/processing/main.go b/processing/main.go
+index 6fe395f..14a9841 100644
+--- a/processing/main.go
++++ b/processing/main.go
+@@ -2,6 +2,7 @@ package main
+ 
+ import (
+ 	"fmt"
++	"time"
+ 
+ 	databasePackage "github.com/kaspa-live/kaspa-graph-inspector/processing/database"
+ 	configPackage "github.com/kaspa-live/kaspa-graph-inspector/processing/infrastructure/config"
+@@ -36,16 +37,22 @@ func main() {
+ 	if err != nil {
+ 		panic(err)
+ 	}
++	database.SetSyncStatus("connecting", 0, 0)
+ 	rpcClient, err := rpcclient.NewRPCClient(rpcAddress, processingPackage.RpcRouteCapacity)
+-	if err != nil {
+-		panic(err)
++	for err != nil {
++		logging.Logger().Warnf("Could not connect to the kaspa node at %s, retrying in 5 seconds: %s", rpcAddress, err)
++		time.Sleep(5 * time.Second)
++		database.SetSyncStatus("connecting", 0, 0)
++		rpcClient, err = rpcclient.NewRPCClient(rpcAddress, processingPackage.RpcRouteCapacity)
+ 	}
+ 
+-	_, err = processingPackage.NewProcessing(config, database, rpcClient)
++	processing, err := processingPackage.NewProcessing(config, database, rpcClient)
+ 	if err != nil {
+ 		logging.LogErrorAndExit("Could not initialize processing: %s", err)
+ 	}
+ 
++	go processing.RunMaintenance()
++
+ 	// This is no longer useful since kaspad v0.12.2
+ 	// that introduce a consensus event channel.
+ 	// See processing.initConsensusEventsHandler.
+diff --git a/processing/processing/history.go b/processing/processing/history.go
+new file mode 100644
+index 0000000..128a0d5
+--- /dev/null
++++ b/processing/processing/history.go
+@@ -0,0 +1,189 @@
++package processing
++
++import (
++	"sort"
++	"sync/atomic"
++	"time"
++
++	"github.com/go-pg/pg/v10"
++	"github.com/kaspa-live/kaspa-graph-inspector/processing/database/model"
++	"github.com/kaspa-live/kaspa-graph-inspector/processing/processing/block"
++)
++
++const (
++	heartbeatInterval   = 5 * time.Second
++	historyTrimInterval = 5 * time.Minute
++)
++
++// setLive records whether the database is following the node in real time
++func (p *Processing) setLive(live bool) {
++	value := uint32(0)
++	if live {
++		value = 1
++		p.database.SetSyncStatus("live", 0, 0)
++	}
++	atomic.StoreUint32(&p.live, value)
++}
++
++func (p *Processing) isLive() bool {
++	return atomic.LoadUint32(&p.live) == 1
++}
++
++// RunMaintenance publishes a heartbeat and deletes the blocks older than the configured history.
++// It never returns.
++func (p *Processing) RunMaintenance() {
++	lastTrim := time.Time{}
++	for ; ; time.Sleep(heartbeatInterval) {
++		if !p.isLive() {
++			continue
++		}
++
++		// The heartbeat stops when the node stops answering
++		_, err := p.rpcClient.GetInfo()
++		if err != nil || !p.isLive() {
++			continue
++		}
++		p.database.SetSyncStatus("live", 0, 0)
++
++		if p.config.HistoryHours > 0 && time.Since(lastTrim) >= historyTrimInterval {
++			lastTrim = time.Now()
++			err := p.trimHistory()
++			if err != nil {
++				log.Errorf("Could not delete old blocks: %s", err)
++			}
++		}
++	}
++}
++
++func (p *Processing) trimHistory() error {
++	p.Lock()
++	defer p.Unlock()
++
++	return p.database.RunInTransaction(func(databaseTransaction *pg.Tx) error {
++		count, err := p.database.DeleteBlocksBefore(databaseTransaction, p.historyStart())
++		if err != nil {
++			return err
++		}
++		if count > 0 {
++			log.Infof("Deleted %d blocks older than %g hours", count, p.config.HistoryHours)
++		}
++		return nil
++	})
++}
++
++// historyStart returns the timestamp in milliseconds where the kept history begins
++func (p *Processing) historyStart() int64 {
++	return time.Now().UnixMilli() - int64(p.config.HistoryHours*float64(time.Hour/time.Millisecond))
++}
++
++// resolveSyncBlock returns the block from which the database gets synced.
++//
++// By default it is the pruning point. When the history is limited it is either the lowest usable
++// chain block in the database or, if the database is empty or too old, the first chain block of
++// the node which is inside the history.
++func (p *Processing) resolveSyncBlock() (*block.Block, error) {
++	dagInfo, err := p.rpcClient.GetBlockDAGInfo()
++	if err != nil {
++		return nil, err
++	}
++	pruningPoint, err := p.getDomainBlockFromString(dagInfo.PruningPointHash)
++	if err != nil {
++		return nil, err
++	}
++	if p.config.HistoryHours <= 0 {
++		return pruningPoint, nil
++	}
++	historyStart := p.historyStart()
++
++	if !p.config.ClearDB {
++		storedBlock, err := p.findStoredSyncBlock(pruningPoint, historyStart)
++		if err != nil {
++			return nil, err
++		}
++		if storedBlock != nil {
++			return storedBlock, nil
++		}
++	}
++
++	if timestamp(pruningPoint) >= historyStart {
++		return pruningPoint, nil
++	}
++
++	log.Infof("Searching for the first chain block of the last %g hours", p.config.HistoryHours)
++	low := pruningPoint
++	for {
++		chain, err := p.rpcClient.GetVirtualSelectedParentChainFromBlock(low.Hash.String(), false)
++		if err != nil {
++			return nil, err
++		}
++		hashes := chain.AddedChainBlockHashes
++		if len(hashes) == 0 {
++			// All the chain is older than the history
++			return low, nil
++		}
++		last, err := p.getDomainBlockFromString(hashes[len(hashes)-1])
++		if err != nil {
++			return nil, err
++		}
++		if timestamp(last) < historyStart {
++			low = last
++			continue
++		}
++
++		var searchErr error
++		index := sort.Search(len(hashes)-1, func(i int) bool {
++			if searchErr != nil {
++				return true
++			}
++			candidate, err := p.getDomainBlockFromString(hashes[i])
++			if err != nil {
++				searchErr = err
++				return true
++			}
++			return timestamp(candidate) >= historyStart
++		})
++		if searchErr != nil {
++			return nil, searchErr
++		}
++		return p.getDomainBlockFromString(hashes[index])
++	}
++}
++
++// findStoredSyncBlock returns the lowest chain block in the database from which it can be resumed,
++// or nil if the database must be rebuilt
++func (p *Processing) findStoredSyncBlock(pruningPoint *block.Block, historyStart int64) (*block.Block, error) {
++	var highest, lowest *model.Block
++	err := p.database.RunInTransaction(func(databaseTransaction *pg.Tx) error {
++		var err error
++		highest, err = p.database.HighestBlockInVirtualSelectedParentChain(databaseTransaction)
++		if err != nil {
++			return err
++		}
++		lowest, err = p.database.LowestBlockInVirtualSelectedParentChain(
++			databaseTransaction, pruningPoint.Domain.Header.DAAScore(), historyStart)
++		return err
++	})
++	if err != nil {
++		return nil, err
++	}
++	if len(highest.BlockHash) == 0 || len(lowest.BlockHash) == 0 {
++		return nil, nil
++	}
++
++	// The node must still know the point where the database stopped
++	_, err = p.getDomainBlockFromString(highest.BlockHash)
++	if err != nil {
++		log.Warnf("The node does not know stored block %s, rebuilding the database: %s", highest.BlockHash, err)
++		return nil, nil
++	}
++	storedBlock, err := p.getDomainBlockFromString(lowest.BlockHash)
++	if err != nil {
++		log.Warnf("The node does not know stored block %s, rebuilding the database: %s", lowest.BlockHash, err)
++		return nil, nil
++	}
++	return storedBlock, nil
++}
++
++func timestamp(block *block.Block) int64 {
++	return block.Domain.Header.TimeInMilliseconds()
++}
+diff --git a/processing/processing/processing.go b/processing/processing/processing.go
+index bf39e06..53562f5 100644
+--- a/processing/processing/processing.go
++++ b/processing/processing/processing.go
+@@ -33,6 +33,7 @@ type Processing struct {
+ 
+ 	syncBlock *block.Block
+ 	syncing   bool
++	live      uint32
+ 
+ 	sync.Mutex
+ }
+@@ -76,6 +77,7 @@ func (p *Processing) init() error {
+ 		return err
+ 	}
+ 
++	p.setLive(false)
+ 	err = p.waitForSyncedRpcClient()
+ 	if err != nil {
+ 		return err
+@@ -101,23 +103,19 @@ func (p *Processing) init() error {
+ 		return err
+ 	}
+ 
++	p.setLive(true)
++
+ 	return nil
+ }
+ 
+ func (p *Processing) initRpcClientEventHandler() {
+ 	p.rpcClient.SetOnReconnectedHandler(func() {
+-		log.Infof("Handling a RPC client reconnected event...")
+-		if p.syncing {
+-			log.Infof("Disconnected during database syncing so ignoring the event")
+-			return
+-		}
+-
+-		// Resync the database and resubscribe to node events
+-		log.Infof("Resync the database and resubscribe to the relevant node events")
+-		err := p.init()
+-		if err != nil {
+-			panic(err)
+-		}
++		// Several of these events can be raised for a single disconnection, some of them before the
++		// new connection is usable. Resuming from a fresh process is quick and always consistent,
++		// so let the container restart this one.
++		p.setLive(false)
++		p.database.SetSyncStatus("connecting", 0, 0)
++		logging.LogErrorAndExit("Lost the connection to the kaspa node, restarting to resync")
+ 	})
+ }
+ 
+@@ -216,6 +214,7 @@ func (p *Processing) waitForSyncedRpcClient() error {
+ 		if cycle == 0 {
+ 			log.Infof("Waiting for the node to finish IBD...")
+ 		}
++		p.database.SetSyncStatus("node-syncing", 0, 0)
+ 		// Wait for 3 seconds
+ 		time.Sleep(3 * time.Second)
+ 	}
+@@ -225,20 +224,37 @@ func (p *Processing) ResyncDatabase() error {
+ 	p.Lock()
+ 	defer p.Unlock()
+ 
+-	return p.database.RunInTransaction(func(databaseTransaction *pg.Tx) error {
+-		p.syncing = true
+-		log.Infof("Resyncing database")
+-		defer log.Infof("Finished resyncing database")
++	p.database.SetSyncStatus("syncing", 0, 0)
+ 
+-		dagInfo, err := p.rpcClient.GetBlockDAGInfo()
+-		if err != nil {
+-			return err
+-		}
++	var err error
++	p.syncBlock, err = p.resolveSyncBlock()
++	if err != nil {
++		return err
++	}
+ 
+-		p.syncBlock, err = p.getDomainBlockFromString(dagInfo.PruningPointHash)
++	// Clear in a transaction of its own. Truncating tables locks them until commit, which would
++	// otherwise block every API query for as long as the initial sync takes.
++	err = p.database.RunInTransaction(func(databaseTransaction *pg.Tx) error {
++		hasSyncBlock, err := p.database.DoesBlockExist(databaseTransaction, p.syncBlock.Hash)
+ 		if err != nil {
+ 			return err
+ 		}
++		if hasSyncBlock && !p.config.ClearDB {
++			return nil
++		}
++		return p.database.Clear(databaseTransaction)
++	})
++	if err != nil {
++		return err
++	}
++	// Only clear on the first sync, not every time the node reconnects
++	p.config.ClearDB = false
++
++	return p.database.RunInTransaction(func(databaseTransaction *pg.Tx) error {
++		p.syncing = true
++		log.Infof("Resyncing database")
++		defer log.Infof("Finished resyncing database")
++
+ 		hasPruningBlock, err := p.database.DoesBlockExist(databaseTransaction, p.syncBlock.Hash)
+ 		if err != nil {
+ 			return err
+@@ -247,11 +263,11 @@ func (p *Processing) ResyncDatabase() error {
+ 		vspcCycle := 0
+ 		lowBlock := p.syncBlock
+ 
+-		keepDatabase := hasPruningBlock && !p.config.ClearDB // && false
++		keepDatabase := hasPruningBlock
+ 		if keepDatabase {
+ 			// The pruning block is already in the database
+ 			// so we keep the database as it is and sync the new blocks
+-			log.Infof("Pruning point %s is already in the database", p.syncBlock.Hash)
++			log.Infof("Sync block %s is already in the database", p.syncBlock.Hash)
+ 			log.Infof("Database kept")
+ 
+ 			pruningBlockHeight, err := p.database.BlockHeightByHash(databaseTransaction, p.syncBlock.Hash)
+@@ -273,15 +289,8 @@ func (p *Processing) ResyncDatabase() error {
+ 		} else {
+ 			// The pruning block was not found in the database
+ 			// so we start from scratch.
+-			err = p.database.Clear(databaseTransaction)
+-			if err != nil {
+-				return err
+-			}
+-			if !hasPruningBlock {
+-				log.Infof("Pruning point %s is not in the database", p.syncBlock.Hash)
+-			}
+ 			log.Infof("Database cleared")
+-			log.Infof("Sync starting point set at the pruning point %s", p.syncBlock.Hash)
++			log.Infof("Sync starting point set at %s", p.syncBlock.Hash)
+ 
+ 			// We add the full merge sets of the sync block into the database.
+ 			// This will set the added deps as disconnected placeholders but will allow an errorless
+@@ -339,6 +348,9 @@ func (p *Processing) ResyncDatabase() error {
+ 				}
+ 
+ 				addedCount := i + 1 - startIndex
++				if cycle == 0 && addedCount%200 == 0 {
++					p.database.SetSyncStatus("syncing", addedCount, totalToAdd)
++				}
+ 				if addedCount%1000 == 0 || addedCount == totalToAdd {
+ 					log.Infof("Cycle %d - Added %d/%d blocks to the database", cycle, addedCount, totalToAdd)
+ 				}
+diff --git a/web/package-lock.json b/web/package-lock.json
+index ae508bd..f2eccef 100644
+--- a/web/package-lock.json
++++ b/web/package-lock.json
+@@ -13,6 +13,8 @@
+         "@emotion/babel-plugin": "^11.10.5",
+         "@emotion/react": "^11.10.5",
+         "@emotion/styled": "^11.10.5",
++        "@fontsource/red-hat-mono": "^5.3.1",
++        "@fontsource/roboto": "^5.3.1",
+         "@mui/icons-material": "^5.10.14",
+         "@mui/material": "^5.10.14",
+         "@pixi/graphics-extras": "^6.3.0",
+@@ -2315,6 +2317,24 @@
+         "url": "https://github.com/sponsors/sindresorhus"
+       }
+     },
++    "node_modules/@fontsource/red-hat-mono": {
++      "version": "5.3.1",
++      "resolved": "https://registry.npmjs.org/@fontsource/red-hat-mono/-/red-hat-mono-5.3.1.tgz",
++      "integrity": "sha512-ewJJJjI17rLigzVLubUK46rE7zwArQRuklFFS5NC01lAk5OZ5r03krGSY1ijHLG/SBK76qottHSH/KKgN1Ej1Q==",
++      "license": "OFL-1.1",
++      "funding": {
++        "url": "https://github.com/sponsors/ayuhito"
++      }
++    },
++    "node_modules/@fontsource/roboto": {
++      "version": "5.3.1",
++      "resolved": "https://registry.npmjs.org/@fontsource/roboto/-/roboto-5.3.1.tgz",
++      "integrity": "sha512-tkzW42hwQnrcWdr3yjZldgTslD3z9l8z93BE478r/hAWTDKoq4fZR6tgAaGVheYH8j+M/ffa8R8iaDPsau2fyw==",
++      "license": "OFL-1.1",
++      "funding": {
++        "url": "https://github.com/sponsors/ayuhito"
++      }
++    },
+     "node_modules/@humanwhocodes/config-array": {
+       "version": "0.11.7",
+       "resolved": "https://registry.npmjs.org/@humanwhocodes/config-array/-/config-array-0.11.7.tgz",
+@@ -18996,6 +19016,16 @@
+         }
+       }
+     },
++    "@fontsource/red-hat-mono": {
++      "version": "5.3.1",
++      "resolved": "https://registry.npmjs.org/@fontsource/red-hat-mono/-/red-hat-mono-5.3.1.tgz",
++      "integrity": "sha512-ewJJJjI17rLigzVLubUK46rE7zwArQRuklFFS5NC01lAk5OZ5r03krGSY1ijHLG/SBK76qottHSH/KKgN1Ej1Q=="
++    },
++    "@fontsource/roboto": {
++      "version": "5.3.1",
++      "resolved": "https://registry.npmjs.org/@fontsource/roboto/-/roboto-5.3.1.tgz",
++      "integrity": "sha512-tkzW42hwQnrcWdr3yjZldgTslD3z9l8z93BE478r/hAWTDKoq4fZR6tgAaGVheYH8j+M/ffa8R8iaDPsau2fyw=="
++    },
+     "@humanwhocodes/config-array": {
+       "version": "0.11.7",
+       "resolved": "https://registry.npmjs.org/@humanwhocodes/config-array/-/config-array-0.11.7.tgz",
+diff --git a/web/package.json b/web/package.json
+index e400650..82b190c 100644
+--- a/web/package.json
++++ b/web/package.json
+@@ -9,6 +9,8 @@
+     "@emotion/babel-plugin": "^11.10.5",
+     "@emotion/react": "^11.10.5",
+     "@emotion/styled": "^11.10.5",
++    "@fontsource/red-hat-mono": "^5.3.1",
++    "@fontsource/roboto": "^5.3.1",
+     "@mui/icons-material": "^5.10.14",
+     "@mui/material": "^5.10.14",
+     "@pixi/graphics-extras": "^6.3.0",
+diff --git a/web/public/index.html b/web/public/index.html
+index af17f57..26695b0 100644
+--- a/web/public/index.html
++++ b/web/public/index.html
+@@ -6,14 +6,7 @@
+     <meta name="apple-mobile-web-app-capable" content="yes">
+     <link rel="icon" type="image/png" href="%PUBLIC_URL%/favicon.png" />
+     <link rel="apple-touch-icon" sizes="180x180" href="%PUBLIC_URL%/apple-touch-icon.png" />
+-    <link
+-      rel="stylesheet"
+-      href="https://fonts.googleapis.com/css?family=Roboto:300,400,500,700&display=swap"
+-    />
+-    <link
+-      rel="stylesheet"
+-      href="https://fonts.googleapis.com/css?family=Red Hat Mono:300,400,500,700&display=swap"
+-    />
++    <meta name="color-scheme" content="dark light" />
+     <title>Kaspa Graph Inspector</title>
+ </head>
+ <body>
+@@ -23,7 +16,7 @@
+     id="kgi-root"
+     data-interactive="true"
+     data-scale="0.5"
+-    data-theme="light"
++    data-theme="dark"
+   ></div>
+ </div>
+ </body>
+diff --git a/web/src/App.tsx b/web/src/App.tsx
+index 65528c2..3f9ce80 100644
+--- a/web/src/App.tsx
++++ b/web/src/App.tsx
+@@ -1,6 +1,6 @@
+ import { createTheme, ThemeProvider, StyledEngineProvider } from '@mui/material';
+ import Dag from "./dag/Dag";
+-import { useState, useRef } from "react";
++import { useEffect, useState, useRef } from "react";
+ import BlockInformationPanel from "./components/panel/BlockInformation";
+ import Canvas from "./components/Canvas";
+ import Sidebar from './components/sidebar/Sidebar';
+@@ -10,12 +10,15 @@ import SlideItem from './components/base/SlideItem';
+ import AppContainer from './components/base/AppContainer';
+ import GlobalStyles from '@mui/material/GlobalStyles';
+ import { theme } from './dag/Theme';
++import ThemeSelect from './components/ThemeSelect';
++import SyncStatusBanner from './components/SyncStatusBanner';
++import { storeThemeType, ThemeType, ThemeTypeConst } from './model/ThemeType';
+ import { Params } from './Params';
+ 
+ export const App = ({ params }: { params: Params }) => {
+     const [blockInformationState, setBlockInformationState] = useState<BlockInformation | null>(null);
+     const [appConfigState, setAppConfig] = useState<AppConfig | null>(null);
+-    const [paramsState] = useState(params);
++    const [paramsState, setParamsState] = useState(params);
+     const [wasBlockSetState, setWasBlockSetState] = useState(false);
+     const [wasBlockInformationPanelCloseRequested, setBlockInformationPanelCloseRequested] = useState(false);
+     const [isBlockInformationPanelOpenState, setBlockInformationPanelOpenState] = useState(false);
+@@ -54,6 +57,17 @@ export const App = ({ params }: { params: Params }) => {
+ 
+     const muiTheme = createTheme(theme.options);
+ 
++    // Native controls (dropdown lists, scrollbars) follow the theme too
++    useEffect(() => {
++        document.documentElement.style.colorScheme = paramsState.theme === ThemeTypeConst.LIGHT ? "light" : "dark";
++    }, [paramsState.theme]);
++
++    const changeTheme = (themeType: ThemeType) => {
++        storeThemeType(themeType);
++        dag.setThemeType(themeType);
++        setParamsState({ ...paramsState, theme: themeType });
++    };
++
+     return (
+         <StyledEngineProvider injectFirst>
+             <ThemeProvider theme={muiTheme}>
+@@ -76,6 +90,10 @@ export const App = ({ params }: { params: Params }) => {
+                     ref={appContainerRef}
+                 >
+                     <Canvas dag={dag} />
++                    {paramsState.interactive && <>
++                        <ThemeSelect themeType={paramsState.theme} onChange={changeTheme} />
++                        <SyncStatusBanner />
++                    </>}
+                     <Sidebar dag={dag} appConfig={appConfigState} params={paramsState} />
+ 
+                     {!wasBlockSetState || !paramsState.interactive ? undefined :
+diff --git a/web/src/Params.ts b/web/src/Params.ts
+index adaa788..f4066ed 100644
+--- a/web/src/Params.ts
++++ b/web/src/Params.ts
+@@ -1,5 +1,5 @@
+ import { parseBoolean, parseNumber } from './common/tools';
+-import { parseThemeType, ThemeType } from './model/ThemeType';
++import { loadThemeType, parseThemeType, ThemeType } from './model/ThemeType';
+ 
+ export type Params = {
+     interactive: boolean,
+@@ -10,7 +10,7 @@ export type Params = {
+ export function getParams(target: HTMLDivElement, defaultValues: Params): Params {
+     const interactive = parseUrlParamInteractive(parseBoolean(target.dataset[InteractiveParamName], defaultValues.interactive));
+     const scale = parseUrlParamScale(parseNumber(target.dataset[ScaleParamName], defaultValues.scale));
+-    const theme = parseUrlParamTheme(parseThemeType(target.dataset[ThemeParamName], defaultValues.theme));
++    const theme = parseUrlParamTheme(loadThemeType(parseThemeType(target.dataset[ThemeParamName], defaultValues.theme)));
+     return {
+         interactive: interactive,
+         scale: scale,
+diff --git a/web/src/addresses.ts b/web/src/addresses.ts
+index 1c3725f..7282943 100644
+--- a/web/src/addresses.ts
++++ b/web/src/addresses.ts
+@@ -7,6 +7,10 @@ const resolveAddress = (environmentVariableName: string): string => {
+     if (!address) {
+         throw new Error(`The ${environmentVariableName} environment variable is required`);
+     }
++    // A path is relative to the server of this page
++    if (address.startsWith("/")) {
++        return `${window.location.origin}${address}`;
++    }
+     const prefix = address.includes("//") ? "" : `${window.location.protocol}//`;
+     return `${prefix}${address}`;
+ };
+diff --git a/web/src/components/SyncStatusBanner.tsx b/web/src/components/SyncStatusBanner.tsx
+new file mode 100644
+index 0000000..7bf6bb6
+--- /dev/null
++++ b/web/src/components/SyncStatusBanner.tsx
+@@ -0,0 +1,77 @@
++import { Box, LinearProgress, Paper, Typography } from "@mui/material";
++import { useEffect, useState } from "react";
++import ApiDataSource from "../data/ApiDataSource";
++import { SyncStatus } from "../model/SyncStatus";
++
++const dataSource = new ApiDataSource();
++const pollInterval = 2000;
++
++// The processing tier updates its status every 5 seconds when everything is fine
++const maxAgeInSeconds = 60;
++
++const describe = (status: SyncStatus): [title: string, details: string] | null => {
++    if (status.state === "live" && status.ageInSeconds < maxAgeInSeconds) {
++        return null;
++    }
++    if (status.state === "node-syncing") {
++        return ["Your Kaspa node is still syncing", "The graph appears once Rusty Kaspad has caught up with the network."];
++    }
++    if (status.state === "syncing") {
++        return status.total > 0
++            ? ["Loading the DAG from your node", `${status.done.toLocaleString()} of ${status.total.toLocaleString()} blocks`]
++            : ["Loading the DAG from your node", "Listing the recent blocks..."];
++    }
++    return ["Waiting for your Kaspa node", "Check that the Rusty Kaspad app is running."];
++};
++
++const SyncStatusBanner = () => {
++    const [status, setStatus] = useState<SyncStatus | null>(null);
++
++    useEffect(() => {
++        let timeoutId: number;
++        let stopped = false;
++        const poll = async () => {
++            try {
++                const newStatus = await dataSource.getSyncStatus();
++                if (newStatus && !stopped) {
++                    setStatus(newStatus);
++                }
++            } finally {
++                if (!stopped) {
++                    timeoutId = window.setTimeout(poll, pollInterval);
++                }
++            }
++        };
++        poll();
++        return () => {
++            stopped = true;
++            window.clearTimeout(timeoutId);
++        };
++    }, []);
++
++    const description = status && describe(status);
++    if (!status || !description) {
++        return null;
++    }
++
++    const hasProgress = status.state === "syncing" && status.total > 0;
++    return (
++        <Box role="status" sx={{
++            position: "absolute",
++            top: "calc(2vw + 108px)",
++            left: "2vw",
++            width: "min(340px, calc(100vw - 4vw))",
++        }}>
++            <Paper elevation={4} sx={{ padding: "16px", borderRadius: "8px" }}>
++                <Typography variant="subtitle1" sx={{ fontWeight: 500 }}>{description[0]}</Typography>
++                <Typography variant="body2" color="text.secondary" sx={{ mb: "12px" }}>{description[1]}</Typography>
++                <LinearProgress
++                    variant={hasProgress ? "determinate" : "indeterminate"}
++                    value={hasProgress ? 100 * status.done / status.total : undefined}
++                />
++            </Paper>
++        </Box>
++    );
++};
++
++export default SyncStatusBanner;
+diff --git a/web/src/components/ThemeSelect.tsx b/web/src/components/ThemeSelect.tsx
+new file mode 100644
+index 0000000..0d1a0c4
+--- /dev/null
++++ b/web/src/components/ThemeSelect.tsx
+@@ -0,0 +1,45 @@
++import { Box } from "@mui/material";
++import { styled } from "@mui/material/styles";
++import { parseThemeType, ThemeType, ThemeTypeConst } from "../model/ThemeType";
++
++const Select = styled("select")(({ theme }) => ({
++    font: "inherit",
++    fontWeight: 500,
++    color: theme.palette.text.primary,
++    backgroundColor: theme.palette.background.paper,
++    border: `1px solid ${theme.palette.divider}`,
++    borderRadius: "8px",
++    padding: "8px 10px",
++    cursor: "pointer",
++    "&:hover, &:focus-visible": {
++        borderColor: theme.palette.primary.main,
++        outline: "none",
++    },
++}));
++
++const ThemeSelect = ({ themeType, onChange }: { themeType: ThemeType, onChange: (themeType: ThemeType) => void }) => (
++    <Box component="label" sx={{
++        position: "absolute",
++        top: "2vw",
++        // On the left of the logo, where the block information panel does not cover it
++        right: "calc(2.5vw + 92px + 20px)",
++        height: "92px",
++
++        display: "flex",
++        alignItems: "center",
++        gap: "8px",
++
++        fontFamily: "Roboto, sans-serif",
++        fontSize: "14px",
++        color: "text.secondary",
++    }}>
++        Theme
++        <Select value={themeType} onChange={event => onChange(parseThemeType(event.target.value, themeType))}>
++            <option value={ThemeTypeConst.DARK}>Dark</option>
++            <option value={ThemeTypeConst.LIGHT}>Light</option>
++            <option value={ThemeTypeConst.KASPA}>Kaspa</option>
++        </Select>
++    </Box>
++);
++
++export default ThemeSelect;
+diff --git a/web/src/dag/BlockSprite.ts b/web/src/dag/BlockSprite.ts
+index 7288e66..58d3d3f 100644
+--- a/web/src/dag/BlockSprite.ts
++++ b/web/src/dag/BlockSprite.ts
+@@ -12,7 +12,9 @@ const blockTextures: { [key: string]: PIXI.RenderTexture } = {};
+ 
+ const blockTexture = (application: PIXI.Application, blockSize: number, blockColor: BlockColor): PIXI.RenderTexture => {
+     const resolution = application.renderer.resolution;
+-    const key = `${blockSize}-${blockColor}-${resolution}`
++    // Textures embed the border, which depends on the theme
++    const border = theme.components.block[blockColor].border;
++    const key = `${blockSize}-${blockColor}-${resolution}-${border.color}-${border.width}`
+     if (!blockTextures[key]) {
+         const graphics = new PIXI.Graphics();
+         graphics.lineStyle(theme.scale(theme.components.block[blockColor].border.width, blockSize), theme.components.block[blockColor].border.color, 1, 0.5);
+diff --git a/web/src/dag/Dag.ts b/web/src/dag/Dag.ts
+index f351e5f..312def5 100644
+--- a/web/src/dag/Dag.ts
++++ b/web/src/dag/Dag.ts
+@@ -5,7 +5,9 @@ import { getBlockChildIds } from "../model/BlocksAndEdgesAndHeightGroups"
+ import { Ticker } from "@createjs/core";
+ import { BlockInformation } from "../model/BlockInformation";
+ import DataSource, { resolveDataSource } from "../data/DataSource";
+-import { theme } from "./Theme";
++import { setTheme, theme } from "./Theme";
++import { updateTheme } from "./EdgeSprite";
++import { ThemeType } from "../model/ThemeType";
+ import { AppConfig, areAppConfigsEqual, getDefaultAppConfig } from "../model/AppConfig";
+ 
+ export default class Dag {
+@@ -137,6 +139,15 @@ export default class Dag {
+     }
+ 
+ 
++    setThemeType = (themeType: ThemeType) => {
++        setTheme(themeType);
++        updateTheme();
++        if (this.application) {
++            this.application.renderer.backgroundColor = theme.components.dag.backgroundColor;
++            this.timelineContainer!.refreshTheme(this.targetHash);
++        }
++    }
++
+     private resetAppConfig = () => {
+         this.setAppConfig(getDefaultAppConfig())
+     }
+@@ -203,7 +214,10 @@ export default class Dag {
+     private tick = () => {
+         const currentTickId = this.currentTickId;
+         this.resolveTickFunction();
+-        this.currentTickFunction().then(() => {
++        this.currentTickFunction().catch(error => {
++            // A failure must not stop the updates
++            console.error(error);
++        }).then(() => {
+             if (this.currentTickId === currentTickId) {
+                 this.scheduleNextTick();
+             }
+diff --git a/web/src/dag/EdgeSprite.ts b/web/src/dag/EdgeSprite.ts
+index b634012..d09062c 100644
+--- a/web/src/dag/EdgeSprite.ts
++++ b/web/src/dag/EdgeSprite.ts
+@@ -68,6 +68,8 @@ export function updateTheme() {
+ export default class EdgeSprite extends PIXI.Container {
+     private readonly application: PIXI.Application;
+     private readonly fromBlockId: number;
++    // A sprite keeps the theme it was created with, as running animations can outlive a theme change
++    private readonly themeDefs: ThemeEdgeGraphicsDefinitions = themeDefs;
+     private readonly toBlockId: number;
+ 
+     private vectorX: number = 0;
+@@ -93,11 +95,11 @@ export default class EdgeSprite extends PIXI.Container {
+         this.fromBlockId = fromBlockId;
+         this.toBlockId = toBlockId;
+ 
+-        for (let definitionKey in themeDefs.definitionMap) {
++        for (let definitionKey in this.themeDefs.definitionMap) {
+             this.graphicsMap[definitionKey] = this.addNewGraphics();
+         }
+-        this.graphicsMap[themeDefs.normalDefinition.key()].alpha = 1.0;
+-        this.baseDefinition = themeDefs.normalDefinition;
++        this.graphicsMap[this.themeDefs.normalDefinition.key()].alpha = 1.0;
++        this.baseDefinition = this.themeDefs.normalDefinition;
+     }
+ 
+     private addNewGraphics = (): PIXI.Graphics => {
+@@ -122,8 +124,8 @@ export default class EdgeSprite extends PIXI.Container {
+             this.blockBoundsVectorX = blockBoundsVectorX;
+             this.blockBoundsVectorY = blockBoundsVectorY;
+ 
+-            for (let definitionKey in themeDefs.definitionMap) {
+-                const definition = themeDefs.definitionMap[definitionKey];
++            for (let definitionKey in this.themeDefs.definitionMap) {
++                const definition = this.themeDefs.definitionMap[definitionKey];
+                 const graphics = this.graphicsMap[definitionKey];
+                 this.renderGraphics(graphics, definition);
+             }
+@@ -255,23 +257,23 @@ export default class EdgeSprite extends PIXI.Container {
+         let definition;
+         if (this.isInVirtualSelectedParentChain) {
+             if (this.isHighlightedParent) {
+-                definition = themeDefs.highlightedParentInVirtualSelectedParentChainDefinition;
++                definition = this.themeDefs.highlightedParentInVirtualSelectedParentChainDefinition;
+             } else if (this.isHighlightedChild) {
+-                definition = themeDefs.highlightedChildInVirtualSelectedParentChainDefinition;
++                definition = this.themeDefs.highlightedChildInVirtualSelectedParentChainDefinition;
+             } else {
+-                definition = themeDefs.inVirtualSelectedParentChainDefinition;
++                definition = this.themeDefs.inVirtualSelectedParentChainDefinition;
+             }
+         } else {
+             if (this.isHighlightedParent) {
+                 if (this.isSelectedParent) {
+-                    definition = themeDefs.highlightedSelectedParentDefinition;
++                    definition = this.themeDefs.highlightedSelectedParentDefinition;
+                 } else {
+-                    definition = themeDefs.highlightedParentDefinition;
++                    definition = this.themeDefs.highlightedParentDefinition;
+                 }
+             } else if (this.isHighlightedChild) {
+-                definition = themeDefs.highlightedChildDefinition;
++                definition = this.themeDefs.highlightedChildDefinition;
+             } else {
+-                definition = themeDefs.normalDefinition;
++                definition = this.themeDefs.normalDefinition;
+             }
+         }
+ 
+diff --git a/web/src/dag/Theme.ts b/web/src/dag/Theme.ts
+index 6ed9b65..69c8fb7 100644
+--- a/web/src/dag/Theme.ts
++++ b/web/src/dag/Theme.ts
+@@ -529,6 +529,152 @@ export const darkTheme: Theme = {
+     }
+ }
+ 
++// Kaspa brand colors: teal on a deep green background
++const kaspaVirtualChainColor = 0x49eacb;
++const kaspaEdgeColor = 0x3d7d73;
++
++export const kaspaTheme: Theme = {
++    ...darkTheme,
++    components: {
++        ...darkTheme.components,
++        block: {
++            ...darkTheme.components.block,
++            blue: {
++                color: {
++                    main: 0x70c7ba,
++                    highlight: 0xb6f5e8,
++                    contrastText: 0x04211e,
++                },
++                border: {
++                    color: 0x062724,
++                    width: 0.0,
++                },
++            },
++            red: {
++                color: {
++                    main: 0xd9575c,
++                    highlight: 0xf0999c,
++                    contrastText: 0xffffff,
++                },
++                border: {
++                    color: 0x062724,
++                    width: 0.0,
++                },
++            },
++            gray: {
++                color: {
++                    main: 0xd5ebe7,
++                    highlight: 0x8fb5ae,
++                    contrastText: 0x2f5a53,
++                },
++                border: {
++                    color: 0x062724,
++                    width: 0.0,
++                },
++            },
++        },
++
++        dag: {
++            ...darkTheme.components.dag,
++            backgroundColor: 0x062724,
++        },
++
++        edge: {
++            normal: {
++                ...darkTheme.components.edge.normal,
++                color: kaspaEdgeColor,
++            },
++            virtualChain: {
++                ...darkTheme.components.edge.virtualChain,
++                color: kaspaVirtualChainColor,
++            },
++            highlighted: {
++                ...darkTheme.components.edge.highlighted,
++                parent: {
++                    ...darkTheme.components.edge.highlighted.parent,
++                    color: kaspaEdgeColor,
++                },
++                child: {
++                    ...darkTheme.components.edge.highlighted.child,
++                    color: kaspaEdgeColor,
++                },
++                selected: {
++                    ...darkTheme.components.edge.highlighted.selected,
++                    color: 0xa6dcd3,
++                },
++                virtualChain: {
++                    parent: {
++                        ...darkTheme.components.edge.highlighted.virtualChain.parent,
++                        color: kaspaVirtualChainColor,
++                    },
++                    child: {
++                        ...darkTheme.components.edge.highlighted.virtualChain.child,
++                        color: kaspaVirtualChainColor,
++                    },
++                },
++            },
++        },
++
++        height: {
++            ...darkTheme.components.height,
++            color: {
++                main: 0xeafffb,
++                highlight: 0x0b3b36,
++                contrastText: 0x6fb0a6,
++            },
++        },
++    },
++
++    options: {
++        palette: {
++            mode: 'dark',
++            primary: {
++                main: "#49eacb",
++            },
++            secondary: {
++                main: "#70c7ba",
++            },
++            background: {
++                paper: "#0b3b36",
++            },
++            text: {
++                primary: "#eafffb",
++                secondary: "#a6dcd3",
++            },
++
++            brand: {
++                logo: {
++                    main: "#49eacb",
++                    contrastText: "#062724",
++                },
++            },
++            block: {
++                blue: {
++                    main: "#70c7ba",
++                    dark: "#2b7a6f",
++                    light: "#9be3d8",
++                },
++                red: {
++                    main: "#d9575c",
++                    dark: "#8f2a30",
++                    light: "#f0999c",
++                },
++                gray: {
++                    main: "#9fbfb9",
++                },
++            },
++            tooltip: {
++                background: {
++                    main: "#0b3b36",
++                },
++                border: {
++                    main: "#49eacb",
++                },
++            }
++        },
++    }
++}
++
+ export function setTheme(themeType: ThemeType) {
+     switch (themeType) {
+         case ThemeTypeConst.LIGHT: {
+@@ -539,6 +685,10 @@ export function setTheme(themeType: ThemeType) {
+             theme = darkTheme;
+             break;
+         }
++        case ThemeTypeConst.KASPA: {
++            theme = kaspaTheme;
++            break;
++        }
+     }
+ }
+ 
+diff --git a/web/src/dag/TimelineContainer.ts b/web/src/dag/TimelineContainer.ts
+index 7fecbc4..30710a1 100644
+--- a/web/src/dag/TimelineContainer.ts
++++ b/web/src/dag/TimelineContainer.ts
+@@ -222,6 +222,29 @@ export default class TimelineContainer extends PIXI.Container {
+         this.recalculateSpritePositions(true);
+     }
+ 
++    // Rebuilds all the sprites so they get the colors of the current theme
++    refreshTheme = (targetHash: string | null) => {
++        const data = this.currentBlocksAndEdgesAndHeightGroups;
++        if (data === null) {
++            return;
++        }
++
++        for (const [sprites, container] of [
++            [this.heightKeysToHeightSprites, this.heightContainer],
++            [this.edgeKeysToEdgeSprites, this.edgeContainer],
++            [this.blockKeysToBlockSprites, this.blockContainer],
++        ] as [{ [key: string]: PIXI.Container }, PIXI.Container][]) {
++            for (const key of Object.keys(sprites)) {
++                delete sprites[key];
++            }
++            container.removeChildren();
++        }
++
++        const targetBlock = targetHash ? this.findBlockWithHash(targetHash) : null;
++        this.currentBlocksAndEdgesAndHeightGroups = null;
++        this.setBlocksAndEdgesAndHeightGroups(data, targetBlock);
++    }
++
+     private assignBlockToBlockSprite = (blockSprite: BlockSprite, block: Block, targetBlockKey: string | null) => {
+         blockSprite.setColor(block.color);
+ 
+diff --git a/web/src/data/ApiDataSource.ts b/web/src/data/ApiDataSource.ts
+index e45aee0..f0f2dfa 100644
+--- a/web/src/data/ApiDataSource.ts
++++ b/web/src/data/ApiDataSource.ts
+@@ -3,6 +3,7 @@ import {BlockHashById} from "../model/BlockHashById";
+ import {apiAddress} from "../addresses";
+ import {BlocksAndEdgesAndHeightGroups} from "../model/BlocksAndEdgesAndHeightGroups";
+ import {AppConfig} from "../model/AppConfig";
++import {SyncStatus} from "../model/SyncStatus";
+ import {packageVersion} from "../version";
+ 
+ export default class ApiDataSource implements DataSource {
+@@ -40,6 +41,10 @@ export default class ApiDataSource implements DataSource {
+             });
+     };
+ 
++    getSyncStatus = (): Promise<SyncStatus | void> => {
++        return this.fetch<SyncStatus>(`${apiAddress}/syncStatus`);
++    };
++
+     private fetch = async <T>(url: string): Promise<T | void> => {
+         const response = await fetch(url)
+             .catch(_ => {
+@@ -48,7 +53,7 @@ export default class ApiDataSource implements DataSource {
+             .then(response => {
+                 return response;
+             });
+-        if (!response) {
++        if (!response || !response.ok) {
+             return Promise.resolve();
+         }
+         return response.json();
+diff --git a/web/src/index.tsx b/web/src/index.tsx
+index 2bf4762..7b6f3ac 100644
+--- a/web/src/index.tsx
++++ b/web/src/index.tsx
+@@ -1,25 +1,34 @@
+ import React from 'react';
+ import ReactDOM from 'react-dom/client';
++import '@fontsource/roboto/latin-300';
++import '@fontsource/roboto/latin-400';
++import '@fontsource/roboto/latin-500';
++import '@fontsource/roboto/latin-700';
++import '@fontsource/red-hat-mono/latin-400';
++import '@fontsource/red-hat-mono/latin-700';
+ import './index.css';
+ import { App, dag } from './App';
+ import { getParams } from './Params';
+ import { ThemeTypeConst } from './model/ThemeType';
+-import { setTheme } from './dag/Theme';
+-import { updateTheme } from './dag/EdgeSprite';
+ 
+ const target = document.getElementById('kgi-root') as HTMLDivElement | null;
+ if (target) {
+     console.log(target.dataset);
+-    const defaultParams = { interactive: true, scale: 0.4, theme: ThemeTypeConst.LIGHT };
++    const defaultParams = { interactive: true, scale: 0.4, theme: ThemeTypeConst.DARK };
+     const params = getParams(target, defaultParams);
+-    setTheme(params.theme);
+-    updateTheme();
++    dag.setThemeType(params.theme);
+     dag.setInteractive(params.interactive);
+     dag.setInitialScale(params.scale);
+     const root = ReactDOM.createRoot(target!);
+-    root.render(
++    const render = () => root.render(
+         <React.StrictMode>
+             <App params={params} />
+         </React.StrictMode>
+     );
++
++    // The canvas does not redraw its texts once a font is loaded, so load it first
++    Promise.race([
++        document.fonts ? document.fonts.load('bold 16px "Red Hat Mono"') : Promise.resolve(),
++        new Promise(resolve => setTimeout(resolve, 2000)),
++    ]).then(render, render);
+ }
+diff --git a/web/src/model/SyncStatus.ts b/web/src/model/SyncStatus.ts
+new file mode 100644
+index 0000000..2f994a9
+--- /dev/null
++++ b/web/src/model/SyncStatus.ts
+@@ -0,0 +1,6 @@
++export type SyncStatus = {
++    state: "connecting" | "node-syncing" | "syncing" | "live",
++    done: number,
++    total: number,
++    ageInSeconds: number,
++};
+diff --git a/web/src/model/ThemeType.ts b/web/src/model/ThemeType.ts
+index 93ce080..f0d2bbd 100644
+--- a/web/src/model/ThemeType.ts
++++ b/web/src/model/ThemeType.ts
+@@ -5,11 +5,13 @@ export type ThemeType = BaseThemeType;
+ interface ThemeTypeConstDefinition {
+     LIGHT: ThemeType;
+     DARK: ThemeType;
++    KASPA: ThemeType;
+ }
+ 
+ export const ThemeTypeConst: ThemeTypeConstDefinition = {
+     LIGHT: "light",
+     DARK: "dark",
++    KASPA: "kaspa",
+ };
+ 
+ export function parseThemeType(value: string | undefined, defaultValue: ThemeType): ThemeType {
+@@ -17,10 +19,30 @@ export function parseThemeType(value: string | undefined, defaultValue: ThemeTyp
+         let v = value.toLowerCase().trim();
+         switch (v) {
+             case ThemeTypeConst.LIGHT:
+-            case ThemeTypeConst.DARK: {
++            case ThemeTypeConst.DARK:
++            case ThemeTypeConst.KASPA: {
+                 return v;
+             }
+         }
+     }
+     return defaultValue;
+-}
+\ No newline at end of file
++}
++
++const StorageKey = "kgi_theme";
++
++// The theme selected in the UI is remembered by the browser
++export function loadThemeType(defaultValue: ThemeType): ThemeType {
++    try {
++        return parseThemeType(window.localStorage.getItem(StorageKey) ?? undefined, defaultValue);
++    } catch {
++        return defaultValue;
++    }
++}
++
++export function storeThemeType(themeType: ThemeType) {
++    try {
++        window.localStorage.setItem(StorageKey, themeType);
++    } catch {
++        // Do nothing
++    }
++}
+diff --git a/web/src/types/Base.ts b/web/src/types/Base.ts
+index d090ecd..7de7b00 100644
+--- a/web/src/types/Base.ts
++++ b/web/src/types/Base.ts
+@@ -1,4 +1,4 @@
+ export { };
+ 
+ export type BlockColor = "blue" | "red" | "gray";
+-export type ThemeType = "light" | "dark";
+\ No newline at end of file
++export type ThemeType = "light" | "dark" | "kaspa";
+\ No newline at end of file
