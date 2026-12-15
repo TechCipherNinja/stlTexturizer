@@ -55,6 +55,10 @@ The image applies `patches/` on top of upstream rusty-kaspa:
 - **USD value:** the balance also shows its value in USD. Your browser fetches the
   KAS price from api.kaspa.org (CoinGecko as a fallback) once a minute; the wallet
   address is never sent to either service.
+- **KAS Market chart:** the Metrics panel shows the KAS/USD price trend over
+  1D / 7D / 30D, with the change, low and high. The browser fetches it from
+  CoinGecko's free keyless API and caches each range (5 min / 30 min / 1 h) to
+  stay inside the free rate limit.
 - **Themes:** a Theme menu in the top bar switches between Dark, Light and Kaspa.
   The choice is saved in the browser. Each theme sets `color-scheme`, so dropdowns,
   scrollbars and inputs match on Windows and macOS.
