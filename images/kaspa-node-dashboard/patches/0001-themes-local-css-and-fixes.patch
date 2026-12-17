@@ -1,0 +1,299 @@
+diff --git a/frontend/dashboard.js b/frontend/dashboard.js
+index b437a73..0b097ae 100644
+--- a/frontend/dashboard.js
++++ b/frontend/dashboard.js
+@@ -106,7 +106,7 @@ class KaspaDashboard {
+      */
+     updateRadialProgress(value, max = this.MAX_PEERS) {
+         const circumference = 2 * Math.PI * 45;
+-        const progress = value / max;
++        const progress = Math.min(value / max, 1);
+         const strokeDashoffset = circumference * (1 - progress);
+         
+         const circle = document.getElementById('radialProgressCircle');
+@@ -347,6 +347,11 @@ class KaspaDashboard {
+             
+             const data = await response.json();
+             
++            if (!data.connection.ready) {
++                this.showDisconnected(data.connection);
++                return;
++            }
++            
+             // Update all dashboard sections with the batched data
+             this.updateConnectionStatus(data.connection);
+             
+@@ -369,7 +374,7 @@ class KaspaDashboard {
+             
+             // Update blockchain stats
+             this.updateBlockchainStats(
+-                { mempoolSize: data.mempool.size },
++                { mempoolSize: data.mempool.size, isSynced: data.kaspad.isSynced },
+                 data.blockdag
+             );
+             
+@@ -396,7 +401,7 @@ class KaspaDashboard {
+     updateNodeStatus(kaspadData) {
+         const status = kaspadData.isSynced ? 'Running' : 'Syncing';
+         this.elements.syncStatus.textContent = status;
+-        this.elements.syncStatus.className = kaspadData.isSynced ? 'text-teal-400' : 'text-yellow-400';
++        this.elements.syncStatus.className = `text-2xl font-bold ${kaspadData.isSynced ? 'text-teal-400' : 'text-yellow-400'}`;
+         
+         const version = kaspadData.version || 'Unknown';
+         this.elements.version.textContent = version === 'Unknown' ? version : `v${version}`;
+@@ -423,14 +428,14 @@ class KaspaDashboard {
+             }
+         };
+         
+-        this.elements.network.textContent = kaspadData.networkName || 'Unknown';
++        this.elements.network.textContent = kaspadData.network || 'Unknown';
+         
+-        const uptime = kaspadData.uptime?.uptime_formatted || 'Unknown';
+-        this.elements.uptime.textContent = uptime.includes('for') ? uptime : `for ${uptime}`;
++        const uptime = kaspadData.uptime?.uptime_formatted;
++        this.elements.uptime.textContent = uptime ? `for ${uptime}` : '';
+         
+         // Update UTXO indexed status
+         const utxoElement = this.elements.utxoIndexed;
+-        if (kaspadData.hasUtxoIndex) {
++        if (kaspadData.isUtxoIndexed) {
+             utxoElement.textContent = 'Yes';
+             utxoElement.className = 'inline-flex items-center px-2 py-1 rounded-full text-xs font-medium border border-teal-500/50 bg-teal-500/10 text-teal-400';
+         } else {
+@@ -559,11 +564,18 @@ class KaspaDashboard {
+      * Handle errors during data fetching
+      */
+     handleError(error) {
+-        this.elements.syncStatus.textContent = 'Error';
+-        this.elements.syncStatus.className = 'error';
+-        
+-        // Update connection status to show disconnected
+-        this.updateConnectionStatus({ connected: false, ready: false });
++        console.error(error);
++        this.showDisconnected({ connected: false, ready: false });
++    }
++    
++    /**
++     * Show that the node does not answer, ie. while it is starting
++     */
++    showDisconnected(connection) {
++        this.elements.syncStatus.textContent = 'Offline';
++        this.elements.syncStatus.className = 'text-2xl font-bold text-red-400';
++        this.elements.uptime.textContent = 'Waiting for the node to answer';
++        this.updateConnectionStatus(connection);
+     }
+ }
+ 
+diff --git a/frontend/index.html b/frontend/index.html
+index d86150d..8d344c5 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -9,23 +9,10 @@
+     <meta http-equiv="Expires" content="0">
+     <title>Kaspa Node Dashboard</title>
+     <link rel="icon" type="image/png" href="kaspa-glow.png">
+-    <script src="https://cdn.tailwindcss.com"></script>
++    <script src="theme.js"></script>
+     <link rel="stylesheet" href="custom.css">
+-    <script>
+-        tailwind.config = {
+-            theme: {
+-                extend: {
+-                    colors: {
+-                        'kaspa-teal': '#0d9488',
+-                        'kaspa-zinc': {
+-                            800: '#27272a',
+-                            900: '#18181b',
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-    </script>
++    <link rel="stylesheet" href="tailwind.css">
++    <link rel="stylesheet" href="themes.css">
+ </head>
+ <body class="bg-black text-gray-200 min-h-screen">
+     <div class="flex min-h-screen w-full flex-col">
+@@ -51,6 +38,14 @@
+                                 </div>
+                             </div>
+                         </div>
++                        <label class="flex items-center gap-2 text-sm text-zinc-400 sm:self-start">
++                            Theme
++                            <select id="themeSelect" class="theme-select">
++                                <option value="dark">Dark</option>
++                                <option value="light">Light</option>
++                                <option value="kaspa">Kaspa</option>
++                            </select>
++                        </label>
+                         <div class="flex-shrink-0 w-full sm:w-auto text-center sm:text-right">
+                             <div class="flex items-center justify-center sm:justify-end gap-2 mb-1">
+                                 <p class="text-sm text-zinc-400">Status</p>
+@@ -123,7 +118,7 @@
+                                 <div class="text-center">
+                                     <p class="text-zinc-400 text-sm mb-4" id="syncDetails">Loading...</p>
+                                     <h2 class="text-6xl font-bold text-gray-50 tracking-tighter mt-1" id="progressText">0%</h2>
+-                                    <p class="text-xs text-zinc-500">Overall Progress</p>
++                                    <p class="text-xs text-zinc-500 mt-3">Overall Progress</p>
+                                 </div>
+                                 <div class="flex justify-between items-center" id="subPhaseContainer" style="display: none;">
+                                     <span class="text-sm text-zinc-400">Sub-Phase: </span>
+diff --git a/frontend/tailwind.config.js b/frontend/tailwind.config.js
+new file mode 100644
+index 0000000..5d03cc2
+--- /dev/null
++++ b/frontend/tailwind.config.js
+@@ -0,0 +1,22 @@
++// Every color is a CSS variable, so a theme only has to change the variables (see themes.css)
++const shades = (name, list) => Object.fromEntries(
++    list.map(shade => [shade, `rgb(var(--${name}-${shade}) / <alpha-value>)`]));
++
++module.exports = {
++    content: ['./index.html', './dashboard.js'],
++    theme: {
++        colors: {
++            transparent: 'transparent',
++            current: 'currentColor',
++            black: 'rgb(var(--page) / <alpha-value>)',
++            gray: shades('gray', [50, 200, 500]),
++            zinc: shades('zinc', [300, 400, 500, 600, 700, 800, 900]),
++            teal: shades('teal', [300, 400, 500]),
++            red: shades('red', [400, 500]),
++            yellow: shades('yellow', [400, 500]),
++            green: shades('green', [400, 500]),
++            orange: shades('orange', [400, 500]),
++            purple: shades('purple', [400, 500]),
++        },
++    },
++};
+diff --git a/frontend/tailwind.css b/frontend/tailwind.css
+new file mode 100644
+index 0000000..b5c61c9
+--- /dev/null
++++ b/frontend/tailwind.css
+@@ -0,0 +1,3 @@
++@tailwind base;
++@tailwind components;
++@tailwind utilities;
+diff --git a/frontend/theme.js b/frontend/theme.js
+new file mode 100644
+index 0000000..097f737
+--- /dev/null
++++ b/frontend/theme.js
+@@ -0,0 +1,19 @@
++// Color theme dropdown: Dark (default), Light, Kaspa. The choice is remembered by the browser.
++(() => {
++    const KEY = 'kaspa_node_theme';
++    const THEMES = ['dark', 'light', 'kaspa'];
++
++    let theme = 'dark';
++    try { theme = localStorage.getItem(KEY); } catch { /* storage is disabled */ }
++    if (!THEMES.includes(theme)) theme = 'dark';
++    document.documentElement.dataset.theme = theme;
++
++    document.addEventListener('DOMContentLoaded', () => {
++        const select = document.getElementById('themeSelect');
++        select.value = theme;
++        select.addEventListener('change', () => {
++            document.documentElement.dataset.theme = select.value;
++            try { localStorage.setItem(KEY, select.value); } catch { /* storage is disabled */ }
++        });
++    });
++})();
+diff --git a/frontend/themes.css b/frontend/themes.css
+new file mode 100644
+index 0000000..a005160
+--- /dev/null
++++ b/frontend/themes.css
+@@ -0,0 +1,90 @@
++/* Color themes: Dark (default), Light and Kaspa. Values are "red green blue". */
++:root {
++    --page: 0 0 0;
++    --gray-50: 249 250 251;
++    --gray-200: 229 231 235;
++    --gray-500: 107 114 128;
++    --zinc-300: 212 212 216;
++    --zinc-400: 161 161 170;
++    --zinc-500: 113 113 122;
++    --zinc-600: 82 82 91;
++    --zinc-700: 63 63 70;
++    --zinc-800: 39 39 42;
++    --zinc-900: 24 24 27;
++    --teal-300: 94 234 212;
++    --teal-400: 45 212 191;
++    --teal-500: 20 184 166;
++    --red-400: 248 113 113;
++    --red-500: 239 68 68;
++    --yellow-400: 250 204 21;
++    --yellow-500: 234 179 8;
++    --green-400: 74 222 128;
++    --green-500: 34 197 94;
++    --orange-400: 251 146 60;
++    --orange-500: 249 115 22;
++    --purple-400: 192 132 252;
++    --purple-500: 168 85 247;
++    color-scheme: dark;
++}
++
++:root[data-theme="light"] {
++    --page: 238 243 245;
++    --gray-50: 15 23 42;
++    --gray-200: 30 41 59;
++    --gray-500: 100 116 139;
++    --zinc-300: 51 65 85;
++    --zinc-400: 71 85 105;
++    --zinc-500: 91 107 124;
++    --zinc-600: 176 190 199;
++    --zinc-700: 213 224 228;
++    --zinc-800: 208 220 225;
++    --zinc-900: 255 255 255;
++    --teal-300: 11 94 84;
++    --teal-400: 15 118 106;
++    --teal-500: 19 133 119;
++    --red-400: 185 28 28;
++    --yellow-400: 146 84 8;
++    --green-400: 21 112 55;
++    --orange-400: 180 66 12;
++    --purple-400: 126 34 206;
++    color-scheme: light;
++}
++
++:root[data-theme="kaspa"] {
++    --page: 6 39 36;
++    --gray-50: 240 255 252;
++    --gray-200: 205 238 232;
++    --gray-500: 111 176 166;
++    --zinc-300: 190 230 223;
++    --zinc-400: 143 207 196;
++    --zinc-500: 116 182 171;
++    --zinc-600: 38 104 95;
++    --zinc-700: 25 84 76;
++    --zinc-800: 22 82 73;
++    --zinc-900: 11 59 54;
++    --teal-300: 182 245 232;
++    --teal-400: 73 234 203;
++    --teal-500: 73 234 203;
++}
++
++.grid-background {
++    background-image:
++        linear-gradient(to right, rgb(var(--zinc-800) / 0.2) 1px, transparent 1px),
++        linear-gradient(to bottom, rgb(var(--zinc-800) / 0.2) 1px, transparent 1px);
++}
++
++.theme-select {
++    background-color: rgb(var(--zinc-900));
++    color: rgb(var(--gray-50));
++    border: 1px solid rgb(var(--zinc-700));
++    border-radius: 0.5rem;
++    padding: 0.4rem 0.6rem;
++    font-size: 0.875rem;
++    cursor: pointer;
++}
++
++.theme-select:hover,
++.theme-select:focus-visible {
++    border-color: rgb(var(--teal-400));
++    outline: none;
++}

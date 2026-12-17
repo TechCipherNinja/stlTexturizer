@@ -1,0 +1,58 @@
+manifestVersion: 1
+id: maker-rusty-kaspad
+implements:
+  - rusty-kaspad
+storage:
+  dataRoot: data
+category: crypto
+name: Rusty Kaspad (Maker)
+version: "2.3.0"
+tagline: Kaspa full node v2.3.0 with a themed dashboard
+icon: https://getumbrel.github.io/umbrel-apps-gallery/rusty-kaspad/icon.svg
+description: >-
+  IMPORTANT: stop the official Rusty Kaspad app before installing this one. Both use the
+  same ports, so only one of them can run at a time.
+
+
+  Rusty Kaspad is the Rust implementation of a Kaspa full node. This app runs v2.3.0 and
+  takes the place of the official app: Kaspa Stratum Bridge and Kaspa Graph Inspector
+  from this store find it on their own.
+
+
+  The dashboard shows the sync progress, connections and peers of your node, with a Dark,
+  Light or Kaspa theme. Your browser remembers the theme.
+
+
+  The first sync takes a few hours. To keep the data of the official app instead, see
+  "Moving the data" in the instructions:
+  https://github.com/TechCipherNinja/stlTexturizer/tree/main/images/kaspa-node-dashboard
+
+
+  Please consider making your node public by forwarding TCP port 16111 on your router to
+  your Umbrel.
+
+
+  Based on the Umbrel app and dashboard by Luke Dunshea, with the node image maintained by
+  supertypo.
+releaseNotes: >-
+  First release in the Maker store, with Rusty Kaspad v2.3.0 and Dark, Light and Kaspa themes.
+
+
+  Node release notes: https://github.com/kaspanet/rusty-kaspa/releases/tag/v2.3.0
+developer: Kaspa Community
+website: https://kaspa.org
+dependencies: []
+repo: https://github.com/kaspanet/rusty-kaspa
+support: https://github.com/TechCipherNinja/stlTexturizer/issues
+port: 5582
+gallery:
+  - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-rusty-kaspad/screenshot-1.jpg
+  - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-rusty-kaspad/screenshot-2.jpg
+  - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-rusty-kaspad/screenshot-3.jpg
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: TechCipherNinja
+submission: https://github.com/TechCipherNinja/stlTexturizer
+backupIgnore:
+  - data/app/*

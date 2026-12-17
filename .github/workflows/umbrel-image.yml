@@ -10,6 +10,7 @@ on:
       - "images/**"
       - ".github/workflows/kaspa-stratum-bridge.yml"
       - ".github/workflows/kaspa-graph-inspector.yml"
+      - ".github/workflows/kaspa-node-dashboard.yml"
       - "**/*.md"
   workflow_dispatch:
 

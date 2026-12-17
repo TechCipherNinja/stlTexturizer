@@ -1,0 +1,47 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      # <app-id>_<service>_1
+      APP_HOST: maker-rusty-kaspad_dashboard_1
+      APP_PORT: 4321
+
+  dashboard:
+    image: ghcr.io/techcipherninja/kaspa-node-dashboard:v1.0.0
+    user: "1000:1000"
+    init: true
+    restart: on-failure
+    volumes:
+      # Read-only, for the sync progress found in the node's log
+      - ${APP_DATA_DIR}/data/app:/node:ro
+    environment:
+      KASPAD_HOST: maker-rusty-kaspad_kaspad_1
+      KASPAD_RPC_PORT: "18110"
+
+  kaspad:
+    image: kaspanet/rusty-kaspad:v2.3.0@sha256:2c9cd12ccf2742634295d33451048110da9d7b83e37b7681a11723fdd765f264
+    restart: on-failure
+    stop_grace_period: 3m
+    # The defaults of the image, except that log files are kept (the dashboard reads them)
+    command:
+      - kaspad
+      - --yes
+      - --disable-upnp
+      - --utxoindex
+      - --rpclisten=0.0.0.0:16110
+      - --rpclisten-borsh=0.0.0.0:17110
+      - --rpclisten-json=0.0.0.0:18110
+    volumes:
+      # Same layout as the official Rusty Kaspad app, so its data can be moved here
+      - ${APP_DATA_DIR}/data/app:/app/data
+    ports:
+      - 16110:16110  # gRPC
+      - 16111:16111  # P2P
+      - 17110:17110  # wRPC (Borsh)
+      - 18110:18110  # wRPC (JSON)
+    networks:
+      default:
+        aliases:
+          # Name of the official app's node: apps made for it find this one instead
+          - rusty-kaspad_kaspad_1
