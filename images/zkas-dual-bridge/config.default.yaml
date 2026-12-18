@@ -1,0 +1,43 @@
+# ZKas + Kaspa dual mining bridge - default config for umbrelOS
+# Copied to the app's data folder on first start; edit it there or from the
+# dashboard (saving from the dashboard removes these comments).
+# kaspad_address (ZKas node) and merged_kaspa_address (Kaspa node) are
+# rewritten at every start to point at the containers on Umbrel.
+# This is direct solo mining: each miner logs in with its own zkas: address
+# and ZKAS rewards go straight to it.
+
+kaspad_address: "zkas-node:16810"
+block_wait_time: 1000
+print_stats: true
+log_to_file: false
+health_check_port: ""
+web_dashboard_port: "0.0.0.0:3030"
+var_diff: true
+shares_per_min: 20
+var_diff_stats: false
+pow2_clamp: true
+extranonce_size: 2
+coinbase_tag_suffix: "umbrel"
+
+# Merged mining: the Kaspa node gives the parent block, and its KAS reward is
+# paid to merged_kaspa_pay_address. Set that address in the dashboard's
+# Merged mining box. While it is empty the bridge mines ZKAS only.
+merged_kaspa_address: "rusty-kaspad_kaspad_1:16110"
+merged_kaspa_pay_address: ""
+
+instances:
+  # 5575 - CPU / GPU / small miners
+  - stratum_port: ":5575"
+    min_share_diff: 4
+    prom_port: ":2124"
+    log_to_file: false
+  # 5576 - small ASICs (e.g. IceRiver KS0 / KS1 class)
+  - stratum_port: ":5576"
+    min_share_diff: 1024
+    prom_port: ":2125"
+    log_to_file: false
+  # 5577 - large ASICs (e.g. KS3 / KS5 class)
+  - stratum_port: ":5577"
+    min_share_diff: 8192
+    prom_port: ":2126"
+    log_to_file: false

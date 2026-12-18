@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b3b36"/>
+      <stop offset="1" stop-color="#062724"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <!-- two linked coins: one hash, two chains -->
+  <circle cx="100" cy="128" r="58" fill="none" stroke="#70c7ba" stroke-width="14"/>
+  <circle cx="156" cy="128" r="58" fill="none" stroke="#49eacb" stroke-width="14"/>
+  <path d="M84 104h40l-40 48h40" fill="none" stroke="#f0fffc" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M148 102v52M148 128l24-26M148 128l24 26" fill="none" stroke="#f0fffc" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,53 @@
+manifestVersion: 1
+id: maker-zkas-dual-mining
+category: crypto
+name: ZKas Dual Mining
+version: "1.0.12-1"
+tagline: Merge-mine ZKas and Kaspa with the same hashes
+icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-zkas-dual-mining/icon.svg
+description: >-
+  ZKas is a privacy-by-default fork of Kaspa that is merge-mined with Kaspa: the same
+  kHeavyHash work from your ASIC or GPU can earn ZKAS and KAS at the same time. This app
+  runs a ZKas full node and the ZKas solo dual-mining Stratum bridge, and uses the Rusty
+  Kaspad node already on your Umbrel for the Kaspa side.
+
+
+  This is solo mining. ZKAS rewards go straight to each miner's own zkas: address. The
+  KAS reward of a merged block goes to one kaspa: address that you set in the dashboard
+  (Metrics, Merged mining box). Until you set it, the app mines ZKAS only.
+
+
+  Point your miner at:
+
+  - stratum+tcp://<umbrel-ip>:5575 for CPU, GPU and small miners
+
+  - stratum+tcp://<umbrel-ip>:5576 for small ASICs
+
+  - stratum+tcp://<umbrel-ip>:5577 for large ASICs
+
+
+  Username: zkas:YOUR_ADDRESS.WORKERNAME  (password: anything)
+
+
+  The ZKas node has to sync before the bridge hands out work, and the Kaspa node must be
+  synced for the KAS side. ZKAS balances are private (shielded), so the dashboard can only
+  show the balance of kaspa: addresses. Ports 5575-5577 are separate from the Kaspa
+  Stratum Bridge, so both apps can run side by side.
+releaseNotes: >-
+  First release: ZKas node zkas-v1.0.14 and the solo-dual-mode bridge (v1.0.12 with the
+  post-fork ZKM1 fix), with the same dashboard extras as the Kaspa Stratum Bridge (hashrate
+  chart, best difficulty, worker charts, wallet balance and USD value, KAS market chart and
+  themes) plus a setting for the KAS payout address.
+developer: ZKas developers
+website: https://zkas.info
+dependencies:
+  - rusty-kaspad
+repo: https://github.com/firecash/solo-dual-mode
+support: https://github.com/TechCipherNinja/stlTexturizer/issues
+port: 5583
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: TechCipherNinja
+submission: https://github.com/TechCipherNinja/stlTexturizer

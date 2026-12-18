@@ -1,0 +1,2999 @@
+diff --git a/bridge/src/kaspaapi.rs b/bridge/src/kaspaapi.rs
+index d7518e9..609bd6a 100644
+--- a/bridge/src/kaspaapi.rs
++++ b/bridge/src/kaspaapi.rs
+@@ -271,7 +271,58 @@ pub struct KaspaApi {
+ /// per-worker fetch storm into ~one call per window.
+ const KASPA_PARENT_TTL: Duration = Duration::from_millis(150);
+ 
++/// Connection to the Kaspa (parent) node used only for dashboard balance
++/// lookups when real merged mining is off (no KAS payout address set yet).
++static KASPA_BALANCE_CLIENT: Lazy<tokio::sync::Mutex<Option<Arc<GrpcClient>>>> = Lazy::new(|| tokio::sync::Mutex::new(None));
++
+ impl KaspaApi {
++    /// The KAS payout address real merged mining is using, if it is on.
++    pub fn merged_kaspa_pay(&self) -> Option<String> {
++        self.kaspa_pay.as_ref().map(|a| a.to_string())
++    }
++
++    /// Full balance of a `kaspa:` address, read from the Kaspa (parent) node's UTXO index.
++    pub async fn kaspa_node_balance(&self, kaspa_node: &str, address: &str) -> Result<u64> {
++        let addr = Address::try_from(address).map_err(|e| anyhow::anyhow!("Failed to parse address: {e:?}"))?;
++        let client = match &self.kaspa_client {
++            Some(kc) => Arc::clone(kc),
++            None => {
++                let mut slot = KASPA_BALANCE_CLIENT.lock().await;
++                if let Some(c) = slot.as_ref() {
++                    Arc::clone(c)
++                } else {
++                    anyhow::ensure!(!kaspa_node.trim().is_empty(), "No Kaspa node configured");
++                    let grpc = if kaspa_node.starts_with("grpc://") { kaspa_node.to_string() } else { format!("grpc://{kaspa_node}") };
++                    let c = Arc::new(
++                        GrpcClient::connect_with_args(
++                            NotificationMode::Direct,
++                            grpc,
++                            None,
++                            true,
++                            None,
++                            false,
++                            Some(500_000),
++                            Default::default(),
++                        )
++                        .await
++                        .context("Could not connect to the Kaspa node")?,
++                    );
++                    *slot = Some(Arc::clone(&c));
++                    c
++                }
++            }
++        };
++        match client.get_utxos_by_addresses_call(None, kaspa_rpc_core::GetUtxosByAddressesRequest::new(vec![addr])).await {
++            Ok(resp) => Ok(resp.entries.iter().fold(0_u64, |acc, e| acc.saturating_add(e.utxo_entry.amount))),
++            Err(e) => {
++                if self.kaspa_client.is_none() {
++                    *KASPA_BALANCE_CLIENT.lock().await = None;
++                }
++                Err(anyhow::anyhow!("Kaspa node: {e}"))
++            }
++        }
++    }
++
+     /// Create a new Kaspa API client.
+     ///
+     /// `coinbase_address_override` carries the pool's address when running in
+diff --git a/bridge/src/main.rs b/bridge/src/main.rs
+index 0f2eaec..b634e19 100644
+--- a/bridge/src/main.rs
++++ b/bridge/src/main.rs
+@@ -320,6 +320,12 @@ async fn main() -> Result<(), anyhow::Error> {
+     )
+     .await
+     .map_err(|e| anyhow::anyhow!("Failed to create Kaspa API client: {}", e))?;
++    prom::set_balance_api(Arc::clone(&kaspa_api));
++    prom::set_kaspa_parent_node(
++        std::env::var("ZKAS_KASPA_NODE")
++            .or_else(|_| std::env::var("FIRECASH_KASPA_NODE"))
++            .unwrap_or_else(|_| config.global.merged_kaspa_address.clone()),
++    );
+ 
+     if !config.global.web_dashboard_port.is_empty() {
+         let web_dashboard_port = config.global.web_dashboard_port.clone();
+diff --git a/bridge/src/prom.rs b/bridge/src/prom.rs
+index 2910c12..052b376 100644
+--- a/bridge/src/prom.rs
++++ b/bridge/src/prom.rs
+@@ -544,6 +544,38 @@ async fn handle_http_request(
+         return Ok(());
+     }
+ 
++    if matches!(mode, HttpMode::Aggregated { .. }) && request.starts_with("GET /api/merged_settings") {
++        send_json(stream, "200 OK", merged_settings_json()).await?;
++        return Ok(());
++    }
++
++    if matches!(mode, HttpMode::Aggregated { .. }) && request.starts_with("POST /api/merged_settings") {
++        let (status, json) = save_merged_settings(request);
++        send_json(stream, status, json).await?;
++        return Ok(());
++    }
++
++    if request.starts_with("GET /api/balance") {
++        let (status, json) = balance_json(path).await;
++        send_json(stream, status, json).await?;
++        return Ok(());
++    }
++
++    if request.starts_with("GET /api/worker_history") {
++        send_json(stream, "200 OK", worker_history_json(path)).await?;
++        return Ok(());
++    }
++
++    if request.starts_with("GET /api/best_difficulty") {
++        send_json(stream, "200 OK", best_difficulty_json(path)).await?;
++        return Ok(());
++    }
++
++    if request.starts_with("GET /api/hashrate_history") {
++        send_json(stream, "200 OK", hashrate_history_json(path)).await?;
++        return Ok(());
++    }
++
+     if request.starts_with("GET /api/status") {
+         let kaspad_version = crate::kaspaapi::NODE_STATUS.lock().server_version.clone().unwrap_or_else(|| "-".to_string());
+         let status_cfg = get_web_status_config();
+@@ -666,6 +698,7 @@ pub async fn start_web_server_all(port: &str) -> Result<(), Box<dyn std::error::
+     use tokio::net::TcpListener;
+ 
+     init_metrics();
++    start_hashrate_sampler();
+ 
+     let addr_str = bind_addr_from_port(port);
+     let addr: SocketAddr = addr_str.parse()?;
+@@ -889,6 +922,7 @@ pub fn record_block_found(worker: &WorkerContext, nonce: u64, bluescore: u64, ha
+         labels.push(&hash);
+         gauge.with_label_values(&labels).set(1.0);
+     }
++    start_new_best_diff_round();
+ }
+ 
+ /// Record a disconnect
+@@ -2021,3 +2055,731 @@ min_share_diff: 8192
+         assert!(saved.contains("instances:"));
+     }
+ }
++
++// ---------------------------------------------------------------------------
++// Dashboard additions: wallet balance lookup (`/api/balance`) and a recorded
++// hashrate history for the dashboard chart (`/api/hashrate_history`).
++// ---------------------------------------------------------------------------
++
++static BALANCE_API: OnceLock<std::sync::Arc<crate::kaspaapi::KaspaApi>> = OnceLock::new();
++
++/// Give the web dashboard access to the node so `/api/balance` can look up addresses.
++pub fn set_balance_api(api: std::sync::Arc<crate::kaspaapi::KaspaApi>) {
++    let _ = BALANCE_API.set(api);
++}
++
++/// How often the total hashrate is sampled.
++const HASHRATE_SAMPLE_SECS: u64 = 60;
++/// Samples kept: 7 days at one sample per minute.
++const HASHRATE_HISTORY_MAX: usize = 7 * 24 * 60;
++/// Most points returned to the chart for any time range.
++const HASHRATE_CHART_MAX_POINTS: u64 = 360;
++/// Save the history to disk every this many samples.
++const HASHRATE_SAVE_EVERY: u32 = 5;
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct HashrateSample {
++    /// Unix time in seconds
++    t: u64,
++    /// Total hashrate of all workers, in H/s
++    total: f64,
++    /// Hashrate per wallet, in H/s
++    #[serde(default)]
++    wallets: Vec<(String, f64)>,
++}
++
++static HASHRATE_HISTORY: OnceLock<parking_lot::Mutex<VecDeque<HashrateSample>>> = OnceLock::new();
++static HASHRATE_SAMPLER_STARTED: OnceLock<()> = OnceLock::new();
++
++fn hashrate_history() -> &'static parking_lot::Mutex<VecDeque<HashrateSample>> {
++    HASHRATE_HISTORY.get_or_init(|| parking_lot::Mutex::new(VecDeque::new()))
++}
++
++fn unix_now_secs() -> u64 {
++    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
++}
++
++/// The history file sits next to the config file.
++fn hashrate_history_path() -> PathBuf {
++    let cfg = get_web_config_path();
++    match cfg.parent() {
++        Some(dir) if !dir.as_os_str().is_empty() => dir.join("hashrate_history.json"),
++        _ => PathBuf::from("hashrate_history.json"),
++    }
++}
++
++async fn load_hashrate_history() {
++    let path = hashrate_history_path();
++    let bytes = match tokio::fs::read(&path).await {
++        Ok(b) => b,
++        Err(_) => return,
++    };
++    match serde_json::from_slice::<Vec<HashrateSample>>(&bytes) {
++        Ok(samples) => {
++            let mut hist = hashrate_history().lock();
++            hist.clear();
++            let skip = samples.len().saturating_sub(HASHRATE_HISTORY_MAX);
++            hist.extend(samples.into_iter().skip(skip));
++            tracing::info!("Loaded {} hashrate history samples from {}", hist.len(), path.display());
++        }
++        Err(e) => tracing::warn!("Ignoring unreadable hashrate history {}: {}", path.display(), e),
++    }
++}
++
++async fn save_hashrate_history() {
++    let snapshot: Vec<HashrateSample> = hashrate_history().lock().iter().cloned().collect();
++    let json = match serde_json::to_vec(&snapshot) {
++        Ok(j) => j,
++        Err(_) => return,
++    };
++    let path = hashrate_history_path();
++    let tmp = path.with_extension("json.tmp");
++    if let Err(e) = tokio::fs::write(&tmp, &json).await {
++        tracing::warn!("Could not save hashrate history to {}: {}", tmp.display(), e);
++        return;
++    }
++    if let Err(e) = tokio::fs::rename(&tmp, &path).await {
++        tracing::warn!("Could not save hashrate history to {}: {}", path.display(), e);
++    }
++}
++
++/// Start recording total and per-wallet hashrate once a minute (only once per process).
++fn start_hashrate_sampler() {
++    if HASHRATE_SAMPLER_STARTED.set(()).is_err() {
++        return;
++    }
++    tokio::spawn(async move {
++        load_hashrate_history().await;
++        load_best_diff_state().await;
++        load_worker_history().await;
++        let mut ticker = tokio::time::interval(Duration::from_secs(HASHRATE_SAMPLE_SECS));
++        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++        let mut since_save: u32 = 0;
++        loop {
++            ticker.tick().await;
++            let stats = get_stats_json_all().await;
++            let mut total = 0.0_f64;
++            let mut wallets: Vec<(String, f64)> = Vec::new();
++            for w in &stats.workers {
++                let hs = w.hashrate * 1e9;
++                if !hs.is_finite() || hs <= 0.0 {
++                    continue;
++                }
++                total += hs;
++                if let Some(entry) = wallets.iter_mut().find(|(addr, _)| *addr == w.wallet) {
++                    entry.1 += hs;
++                } else {
++                    wallets.push((w.wallet.clone(), hs));
++                }
++            }
++            record_worker_samples(&stats.workers, unix_now_secs());
++            {
++                let mut hist = hashrate_history().lock();
++                hist.push_back(HashrateSample { t: unix_now_secs(), total, wallets });
++                while hist.len() > HASHRATE_HISTORY_MAX {
++                    hist.pop_front();
++                }
++            }
++            save_best_diff_state_if_dirty().await;
++            since_save = since_save.saturating_add(1);
++            if since_save >= HASHRATE_SAVE_EVERY {
++                since_save = 0;
++                save_hashrate_history().await;
++                save_worker_history().await;
++            }
++        }
++    });
++}
++
++/// Decode a URL query value (`%3A` -> `:`, `+` -> space).
++fn percent_decode(s: &str) -> String {
++    let bytes = s.as_bytes();
++    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
++    let mut i = 0usize;
++    while i < bytes.len() {
++        let b = bytes[i];
++        if b == b'%'
++            && let Some(hex) = bytes.get(i + 1..i + 3)
++            && let Ok(hex_str) = std::str::from_utf8(hex)
++            && let Ok(v) = u8::from_str_radix(hex_str, 16)
++        {
++            out.push(v);
++            i += 3;
++            continue;
++        }
++        out.push(if b == b'+' { b' ' } else { b });
++        i += 1;
++    }
++    String::from_utf8_lossy(&out).into_owned()
++}
++
++fn query_param(path: &str, name: &str) -> Option<String> {
++    let query = path.split_once('?')?.1;
++    for pair in query.split('&') {
++        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
++        if key == name {
++            return Some(percent_decode(value));
++        }
++    }
++    None
++}
++
++/// `/api/hashrate_history?hours=24&wallet=kaspa:...`
++/// Returns `{"intervalSecs":..,"hours":..,"wallet":..,"points":[[unix_secs, hashrate_hs], ...]}`.
++fn hashrate_history_json(path: &str) -> String {
++    let hours = query_param(path, "hours").and_then(|h| h.trim().parse::<u64>().ok()).unwrap_or(24).clamp(1, 168);
++    let wallet = query_param(path, "wallet").map(|w| w.trim().to_string()).unwrap_or_default();
++    let range_secs = hours.saturating_mul(3600);
++    let since = unix_now_secs().saturating_sub(range_secs);
++
++    let raw: Vec<(u64, f64)> = {
++        let hist = hashrate_history().lock();
++        hist.iter()
++            .filter(|s| s.t >= since)
++            .map(|s| {
++                let hs = if wallet.is_empty() {
++                    s.total
++                } else {
++                    s.wallets.iter().filter(|(addr, _)| addr.contains(wallet.as_str())).map(|(_, h)| *h).sum()
++                };
++                (s.t, hs)
++            })
++            .collect()
++    };
++
++    // Average into time buckets so the chart never gets more than HASHRATE_CHART_MAX_POINTS points.
++    let bucket_secs = (range_secs / HASHRATE_CHART_MAX_POINTS).max(HASHRATE_SAMPLE_SECS);
++    let mut points: Vec<(u64, f64)> = Vec::new();
++    let mut current: Option<u64> = None;
++    let mut sum = 0.0_f64;
++    let mut count = 0_u32;
++    for (t, hs) in raw {
++        let bucket = t / bucket_secs;
++        if current != Some(bucket) {
++            if let Some(cb) = current
++                && count > 0
++            {
++                points.push((cb.saturating_mul(bucket_secs), sum / f64::from(count)));
++            }
++            current = Some(bucket);
++            sum = 0.0;
++            count = 0;
++        }
++        sum += hs;
++        count = count.saturating_add(1);
++    }
++    if let Some(cb) = current
++        && count > 0
++    {
++        points.push((cb.saturating_mul(bucket_secs), sum / f64::from(count)));
++    }
++
++    serde_json::json!({
++        "intervalSecs": bucket_secs,
++        "hours": hours,
++        "wallet": wallet,
++        "points": points,
++    })
++    .to_string()
++}
++
++/// `/api/balance?address=...`
++/// - `kaspa:` addresses: full balance from the Kaspa (parent) node's UTXO index.
++/// - `zkas:` addresses: ZKas has no transparent balances (every coin is a shielded
++///   note), so the answer only says so.
++async fn balance_json(path: &str) -> (&'static str, String) {
++    let address = query_param(path, "address").map(|a| a.trim().to_string()).unwrap_or_default();
++    if address.is_empty() {
++        return ("400 Bad Request", serde_json::json!({ "error": "Enter a full kaspa: address" }).to_string());
++    }
++    if address.to_ascii_lowercase().starts_with("zkas") {
++        return ("200 OK", serde_json::json!({ "address": address, "shielded": true }).to_string());
++    }
++    let Some(api) = BALANCE_API.get() else {
++        return ("503 Service Unavailable", serde_json::json!({ "error": "Not connected to the nodes yet" }).to_string());
++    };
++    let node = KASPA_PARENT_NODE.get().cloned().unwrap_or_default();
++    match api.kaspa_node_balance(&node, &address).await {
++        Ok(sompi) => {
++            let body = serde_json::json!({
++                "address": address,
++                "balanceSompi": sompi,
++                "balanceKas": format!("{}.{:08}", sompi / 100_000_000, sompi % 100_000_000),
++                "checkedAt": unix_now_secs(),
++            });
++            ("200 OK", body.to_string())
++        }
++        Err(e) => {
++            let msg = format!("{:#}", e);
++            let status = if msg.contains("parse") { "400 Bad Request" } else { "502 Bad Gateway" };
++            let friendly = if msg.contains("parse") { "That isn't a valid Kaspa address".to_string() } else { msg };
++            (status, serde_json::json!({ "error": friendly }).to_string())
++        }
++    }
++}
++
++async fn send_json(
++    stream: tokio::net::TcpStream,
++    status: &str,
++    json: String,
++) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
++    let response = format!(
++        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{}",
++        status,
++        json.len(),
++        json
++    );
++    write_response(stream, response, None).await
++}
++
++// ---------------------------------------------------------------------------
++// Best share difficulty per round (`/api/best_difficulty`).
++// A round runs from one confirmed block found by this bridge to the next.
++// Share difficulty uses the node's scale (max target / hash), so it compares
++// directly with the network difficulty: a share at or above it is a block.
++// ---------------------------------------------------------------------------
++
++/// 2^255: the node's maximum difficulty target as f64 (`MAX_DIFFICULTY_TARGET_AS_F64`).
++pub const KASPA_MAX_TARGET_F64: f64 = 5.78960446186581e76;
++const BEST_DIFF_MAX_EVENTS: usize = 5000;
++const BEST_DIFF_MAX_PAST_ROUNDS: usize = 20;
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct BestDiffEvent {
++    t: u64,
++    diff: f64,
++    wallet: String,
++    worker: String,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct BestDiffPastRound {
++    start: u64,
++    end: u64,
++    best: f64,
++    worker: String,
++    wallet: String,
++}
++
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++struct BestDiffState {
++    round_start: u64,
++    /// Each time a worker beats its own best this round, in time order.
++    events: Vec<BestDiffEvent>,
++    #[serde(default)]
++    past_rounds: Vec<BestDiffPastRound>,
++}
++
++static BEST_DIFF: OnceLock<parking_lot::Mutex<BestDiffState>> = OnceLock::new();
++static BEST_DIFF_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++fn best_diff_state() -> &'static parking_lot::Mutex<BestDiffState> {
++    BEST_DIFF.get_or_init(|| parking_lot::Mutex::new(BestDiffState { round_start: unix_now_secs(), ..Default::default() }))
++}
++
++fn best_diff_path() -> PathBuf {
++    hashrate_history_path().with_file_name("best_difficulty.json")
++}
++
++/// Record the achieved difficulty of a valid share.
++pub fn record_share_pow_difficulty(worker: &WorkerContext, diff: f64) {
++    if !diff.is_finite() || diff <= 0.0 {
++        return;
++    }
++    let mut st = best_diff_state().lock();
++    let current = st
++        .events
++        .iter()
++        .rev()
++        .find(|e| e.worker == worker.worker_name && e.wallet == worker.wallet)
++        .map(|e| e.diff)
++        .unwrap_or(0.0);
++    if diff <= current {
++        return;
++    }
++    st.events.push(BestDiffEvent { t: unix_now_secs(), diff, wallet: worker.wallet.clone(), worker: worker.worker_name.clone() });
++    let len = st.events.len();
++    if len > BEST_DIFF_MAX_EVENTS {
++        st.events.drain(0..len - BEST_DIFF_MAX_EVENTS);
++    }
++    BEST_DIFF_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Close the current round (called when a block found by this bridge is confirmed).
++fn start_new_best_diff_round() {
++    let mut st = best_diff_state().lock();
++    let now = unix_now_secs();
++    let start = st.round_start;
++    let best = st.events.iter().max_by(|a, b| a.diff.total_cmp(&b.diff)).cloned();
++    if let Some(best) = best {
++        st.past_rounds.push(BestDiffPastRound { start, end: now, best: best.diff, worker: best.worker, wallet: best.wallet });
++        let len = st.past_rounds.len();
++        if len > BEST_DIFF_MAX_PAST_ROUNDS {
++            st.past_rounds.drain(0..len - BEST_DIFF_MAX_PAST_ROUNDS);
++        }
++    }
++    st.events.clear();
++    st.round_start = now;
++    BEST_DIFF_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
++async fn load_best_diff_state() {
++    let path = best_diff_path();
++    let Ok(bytes) = tokio::fs::read(&path).await else {
++        return;
++    };
++    match serde_json::from_slice::<BestDiffState>(&bytes) {
++        Ok(loaded) => {
++            let mut st = best_diff_state().lock();
++            let fallback_start = st.round_start;
++            // Keep anything recorded before the file was read (normally nothing).
++            let mut events = loaded.events;
++            events.extend(st.events.drain(..));
++            *st = BestDiffState {
++                round_start: if loaded.round_start > 0 { loaded.round_start } else { fallback_start },
++                events,
++                past_rounds: loaded.past_rounds,
++            };
++            tracing::info!("Loaded best difficulty round state from {}", path.display());
++        }
++        Err(e) => tracing::warn!("Ignoring unreadable best difficulty state {}: {}", path.display(), e),
++    }
++}
++
++async fn save_best_diff_state_if_dirty() {
++    if !BEST_DIFF_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
++        return;
++    }
++    let snapshot = best_diff_state().lock().clone();
++    let Ok(json) = serde_json::to_vec(&snapshot) else {
++        return;
++    };
++    let path = best_diff_path();
++    let tmp = path.with_extension("json.tmp");
++    if let Err(e) = tokio::fs::write(&tmp, &json).await {
++        tracing::warn!("Could not save best difficulty state to {}: {}", tmp.display(), e);
++        BEST_DIFF_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
++        return;
++    }
++    if let Err(e) = tokio::fs::rename(&tmp, &path).await {
++        tracing::warn!("Could not save best difficulty state to {}: {}", path.display(), e);
++        BEST_DIFF_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++/// `/api/best_difficulty?wallet=kaspa:...`
++fn best_difficulty_json(path: &str) -> String {
++    let wallet = query_param(path, "wallet").map(|w| w.trim().to_string()).unwrap_or_default();
++    let st = best_diff_state().lock().clone();
++    let matches = |w: &str| wallet.is_empty() || w.contains(wallet.as_str());
++
++    let mut progression: Vec<(u64, f64)> = Vec::new();
++    let mut running = 0.0_f64;
++    let mut per_worker: Vec<&BestDiffEvent> = Vec::new();
++    let mut best: Option<&BestDiffEvent> = None;
++    for e in st.events.iter().filter(|e| matches(e.wallet.as_str())) {
++        if e.diff > running {
++            running = e.diff;
++            progression.push((e.t, e.diff));
++            best = Some(e);
++        }
++        // Events per worker only ever increase, so the last one is that worker's best.
++        if let Some(slot) = per_worker.iter_mut().find(|p| p.worker == e.worker && p.wallet == e.wallet) {
++            *slot = e;
++        } else {
++            per_worker.push(e);
++        }
++    }
++    per_worker.sort_by(|a, b| b.diff.total_cmp(&a.diff));
++    per_worker.truncate(20);
++
++    let past: Vec<&BestDiffPastRound> = st.past_rounds.iter().rev().filter(|r| matches(r.wallet.as_str())).take(10).collect();
++
++    serde_json::json!({
++        "roundStart": st.round_start,
++        "now": unix_now_secs(),
++        "wallet": wallet,
++        "best": best.map(|e| serde_json::json!({ "diff": e.diff, "worker": e.worker, "wallet": e.wallet, "t": e.t })),
++        "progression": progression,
++        "workers": per_worker.iter().map(|e| serde_json::json!({ "worker": e.worker, "wallet": e.wallet, "diff": e.diff, "t": e.t })).collect::<Vec<_>>(),
++        "pastRounds": past,
++    })
++    .to_string()
++}
++
++// ---------------------------------------------------------------------------
++// Per-worker history for the Workers panel charts (`/api/worker_history`).
++// Sampled with the hashrate history (once a minute), kept for 24 hours and
++// saved next to the config as worker_history.json.
++// ---------------------------------------------------------------------------
++
++/// Samples kept per worker: 24 hours at one per minute.
++const WORKER_HISTORY_MAX: usize = 24 * 60;
++/// Workers not seen for this long are dropped from the history.
++const WORKER_HISTORY_KEEP_SECS: u64 = 24 * 3600;
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct WorkerSample {
++    t: u64,
++    /// Hashrate in H/s
++    hs: f64,
++    /// Share counters as reported at this time (they reset when the miner reconnects)
++    shares: u64,
++    stale: u64,
++    invalid: u64,
++    /// Stratum difficulty assigned by vardiff
++    #[serde(default)]
++    diff: f64,
++}
++
++/// Key: "instance|worker|wallet"
++type WorkerHistoryMap = std::collections::HashMap<String, VecDeque<WorkerSample>>;
++
++static WORKER_HISTORY: OnceLock<parking_lot::Mutex<WorkerHistoryMap>> = OnceLock::new();
++
++fn worker_history() -> &'static parking_lot::Mutex<WorkerHistoryMap> {
++    WORKER_HISTORY.get_or_init(|| parking_lot::Mutex::new(WorkerHistoryMap::new()))
++}
++
++fn worker_history_key(instance: &str, worker: &str, wallet: &str) -> String {
++    format!("{}|{}|{}", instance, worker, wallet)
++}
++
++fn worker_history_path() -> PathBuf {
++    hashrate_history_path().with_file_name("worker_history.json")
++}
++
++fn record_worker_samples(workers: &[WorkerInfo], t: u64) {
++    let mut map = worker_history().lock();
++    for w in workers {
++        let hs = w.hashrate * 1e9;
++        let sample = WorkerSample {
++            t,
++            hs: if hs.is_finite() && hs > 0.0 { hs } else { 0.0 },
++            shares: w.shares,
++            stale: w.stale,
++            invalid: w.invalid,
++            diff: w.current_difficulty.filter(|d| d.is_finite()).unwrap_or(0.0),
++        };
++        let series = map.entry(worker_history_key(&w.instance, &w.worker, &w.wallet)).or_default();
++        series.push_back(sample);
++        while series.len() > WORKER_HISTORY_MAX {
++            series.pop_front();
++        }
++    }
++    let cutoff = t.saturating_sub(WORKER_HISTORY_KEEP_SECS);
++    map.retain(|_, series| series.back().is_some_and(|s| s.t >= cutoff));
++}
++
++async fn load_worker_history() {
++    let path = worker_history_path();
++    let Ok(bytes) = tokio::fs::read(&path).await else {
++        return;
++    };
++    match serde_json::from_slice::<WorkerHistoryMap>(&bytes) {
++        Ok(loaded) => {
++            let mut map = worker_history().lock();
++            for (key, mut series) in loaded {
++                while series.len() > WORKER_HISTORY_MAX {
++                    series.pop_front();
++                }
++                map.entry(key).or_insert(series);
++            }
++            tracing::info!("Loaded history for {} workers from {}", map.len(), path.display());
++        }
++        Err(e) => tracing::warn!("Ignoring unreadable worker history {}: {}", path.display(), e),
++    }
++}
++
++async fn save_worker_history() {
++    let snapshot: WorkerHistoryMap = worker_history().lock().clone();
++    let Ok(json) = serde_json::to_vec(&snapshot) else {
++        return;
++    };
++    let path = worker_history_path();
++    let tmp = path.with_extension("json.tmp");
++    if let Err(e) = tokio::fs::write(&tmp, &json).await {
++        tracing::warn!("Could not save worker history to {}: {}", tmp.display(), e);
++        return;
++    }
++    if let Err(e) = tokio::fs::rename(&tmp, &path).await {
++        tracing::warn!("Could not save worker history to {}: {}", path.display(), e);
++    }
++}
++
++/// `/api/worker_history?instance=..&worker=..&wallet=..&hours=24`
++/// Returns `{"bucketSecs":..,"points":[[t, hashrate_hs, accepted, stale, invalid, difficulty], ...]}`
++/// where accepted/stale/invalid are share counts within each bucket.
++fn worker_history_json(path: &str) -> String {
++    let instance = query_param(path, "instance").unwrap_or_default();
++    let worker = query_param(path, "worker").unwrap_or_default();
++    let wallet = query_param(path, "wallet").unwrap_or_default();
++    let hours = query_param(path, "hours").and_then(|h| h.trim().parse::<u64>().ok()).unwrap_or(24).clamp(1, 24);
++    let range_secs = hours.saturating_mul(3600);
++    let since = unix_now_secs().saturating_sub(range_secs);
++
++    let series: Vec<WorkerSample> = worker_history()
++        .lock()
++        .get(&worker_history_key(&instance, &worker, &wallet))
++        .map(|s| s.iter().cloned().collect())
++        .unwrap_or_default();
++
++    // Shares found between samples: the counter rises, or restarts after a reconnect
++    let delta = |prev: u64, cur: u64| if cur >= prev { cur - prev } else { cur };
++
++    let bucket_secs = (range_secs / HASHRATE_CHART_MAX_POINTS).max(HASHRATE_SAMPLE_SECS);
++    let mut points: Vec<(u64, f64, u64, u64, u64, f64)> = Vec::new();
++    let mut prev: Option<&WorkerSample> = None;
++    let mut current: Option<u64> = None;
++    let (mut hs_sum, mut n, mut acc, mut st, mut inv, mut diff) = (0.0_f64, 0_u32, 0_u64, 0_u64, 0_u64, 0.0_f64);
++    for s in &series {
++        let (d_acc, d_st, d_inv) = match prev {
++            Some(p) => (delta(p.shares, s.shares), delta(p.stale, s.stale), delta(p.invalid, s.invalid)),
++            None => (0, 0, 0),
++        };
++        prev = Some(s);
++        if s.t < since {
++            continue;
++        }
++        let bucket = s.t / bucket_secs;
++        if current != Some(bucket) {
++            if let Some(cb) = current
++                && n > 0
++            {
++                points.push((cb.saturating_mul(bucket_secs), hs_sum / f64::from(n), acc, st, inv, diff));
++            }
++            current = Some(bucket);
++            hs_sum = 0.0;
++            n = 0;
++            acc = 0;
++            st = 0;
++            inv = 0;
++        }
++        hs_sum += s.hs;
++        n = n.saturating_add(1);
++        acc = acc.saturating_add(d_acc);
++        st = st.saturating_add(d_st);
++        inv = inv.saturating_add(d_inv);
++        diff = s.diff;
++    }
++    if let Some(cb) = current
++        && n > 0
++    {
++        points.push((cb.saturating_mul(bucket_secs), hs_sum / f64::from(n), acc, st, inv, diff));
++    }
++
++    serde_json::json!({
++        "instance": instance,
++        "worker": worker,
++        "wallet": wallet,
++        "hours": hours,
++        "bucketSecs": bucket_secs,
++        "points": points,
++    })
++    .to_string()
++}
++
++// ---------------------------------------------------------------------------
++// Merged-mining settings for the dashboard (`/api/merged_settings`): the KAS
++// payout address. Saving writes `merged_kaspa_pay_address` into the config
++// file and restarts the bridge (the container restarts it) so it takes effect.
++// ---------------------------------------------------------------------------
++
++static KASPA_PARENT_NODE: OnceLock<String> = OnceLock::new();
++
++/// The Kaspa (parent) node's gRPC address, for balance lookups and the settings view.
++pub fn set_kaspa_parent_node(addr: String) {
++    let _ = KASPA_PARENT_NODE.set(addr);
++}
++
++const MERGED_PAY_KEY: &str = "merged_kaspa_pay_address";
++
++fn configured_merged_pay(config_text: &str) -> String {
++    config_text
++        .lines()
++        .find_map(|line| line.strip_prefix(MERGED_PAY_KEY).and_then(|rest| rest.trim_start().strip_prefix(':')))
++        .map(|v| v.split('#').next().unwrap_or("").trim().trim_matches('"').trim_matches('\'').to_string())
++        .unwrap_or_default()
++}
++
++fn merged_settings_json() -> String {
++    let text = std::fs::read_to_string(get_web_config_path()).unwrap_or_default();
++    let configured = configured_merged_pay(&text);
++    let active = BALANCE_API.get().and_then(|api| api.merged_kaspa_pay());
++    serde_json::json!({
++        "kaspaPayAddress": configured,
++        "activeKaspaPayAddress": active,
++        "kaspaNode": KASPA_PARENT_NODE.get().cloned().unwrap_or_default(),
++        "envOverride": std::env::var("ZKAS_KASPA_PAY").is_ok() || std::env::var("FIRECASH_KASPA_PAY").is_ok(),
++    })
++    .to_string()
++}
++
++/// Validate and save the KAS payout address, then restart the bridge.
++fn save_merged_settings(request: &str) -> (&'static str, String) {
++    // Only the dashboard's own script sends this header; a plain cross-site form cannot.
++    if !request.to_ascii_lowercase().contains("x-requested-with: ks-dashboard") {
++        return ("403 Forbidden", serde_json::json!({ "success": false, "message": "Missing dashboard header" }).to_string());
++    }
++    let body = request.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
++    let parsed: serde_json::Value = match serde_json::from_str(body.trim_end_matches('\0')) {
++        Ok(v) => v,
++        Err(_) => return ("400 Bad Request", serde_json::json!({ "success": false, "message": "Bad request body" }).to_string()),
++    };
++    let address = parsed.get("kaspaPayAddress").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
++    if !address.is_empty() {
++        let lower = address.to_ascii_lowercase();
++        if !lower.starts_with("kaspa:") || kaspa_addresses::Address::try_from(address.as_str()).is_err() {
++            return (
++                "400 Bad Request",
++                serde_json::json!({ "success": false, "message": "That isn't a valid kaspa: address" }).to_string(),
++            );
++        }
++    }
++
++    let path = get_web_config_path();
++    let text = match std::fs::read_to_string(&path) {
++        Ok(t) => t,
++        Err(e) => {
++            return (
++                "500 Internal Server Error",
++                serde_json::json!({ "success": false, "message": format!("Could not read {}: {}", path.display(), e) }).to_string(),
++            );
++        }
++    };
++    let new_line = format!("{}: \"{}\"", MERGED_PAY_KEY, address);
++    let mut replaced = false;
++    let mut lines: Vec<String> = text
++        .lines()
++        .map(|line| {
++            if !replaced && line.starts_with(MERGED_PAY_KEY) && line[MERGED_PAY_KEY.len()..].trim_start().starts_with(':') {
++                replaced = true;
++                new_line.clone()
++            } else {
++                line.to_string()
++            }
++        })
++        .collect();
++    if !replaced {
++        // Top-level keys come before `instances:`
++        let at = lines.iter().position(|l| l.starts_with("instances:")).unwrap_or(lines.len());
++        lines.insert(at, new_line);
++    }
++    let mut out = lines.join("\n");
++    out.push('\n');
++    let tmp = path.with_extension("yaml.tmp");
++    if let Err(e) = std::fs::write(&tmp, &out).and_then(|_| std::fs::rename(&tmp, &path)) {
++        return (
++            "500 Internal Server Error",
++            serde_json::json!({ "success": false, "message": format!("Could not save {}: {}", path.display(), e) }).to_string(),
++        );
++    }
++
++    tracing::warn!("KAS payout address changed from the dashboard; restarting the bridge to apply it");
++    tokio::spawn(async {
++        tokio::time::sleep(Duration::from_millis(1500)).await;
++        // A non-zero code so a restart: on-failure policy brings the bridge straight back
++        std::process::exit(75);
++    });
++    ("200 OK", serde_json::json!({ "success": true, "restarting": true, "kaspaPayAddress": address }).to_string())
++}
+diff --git a/bridge/src/share_handler.rs b/bridge/src/share_handler.rs
+index fdf1bc9..77ded6f 100644
+--- a/bridge/src/share_handler.rs
++++ b/bridge/src/share_handler.rs
+@@ -772,6 +772,8 @@ impl ShareHandler {
+         let mut invalid_share = false;
+         let mut pow_passed;
+         let mut pow_value;
++        // Difficulty this share actually reached, on the node's scale (for the dashboard's best difficulty)
++        let mut achieved_difficulty = 0.0_f64;
+         let max_jobs = state.max_jobs() as u64;
+         let mut compat_job_attempts = 0usize;
+ 
+@@ -1467,6 +1469,13 @@ impl ShareHandler {
+                 if invalid_share {
+                     debug!("found correct job ID: {} (submitted as {})", current_job_id, job_id);
+                 }
++                {
++                    use num_traits::ToPrimitive;
++                    let pv = pow_value.to_f64().unwrap_or(0.0);
++                    if pv > 0.0 {
++                        achieved_difficulty = crate::prom::KASPA_MAX_TARGET_F64 / pv;
++                    }
++                }
+                 invalid_share = false;
+                 break;
+             }
+@@ -1528,6 +1537,7 @@ impl ShareHandler {
+         // Publish the rolling-window hashrate for the dashboard (same value the
+         // console shows), so it no longer reports the since-connect average.
+         crate::prom::set_worker_hashrate(&wctx, stats.windowed_hashrate());
++        crate::prom::record_share_pow_difficulty(&self.worker_prom_context(&ctx, ""), achieved_difficulty);
+         crate::prom::observe_share_accept_latency(&self.instance_id, submit_started.elapsed().as_secs_f64());
+ 
+         // Emit ShareCredited. We use the worker's *assigned* pool
+diff --git a/bridge/static/css/site.css b/bridge/static/css/site.css
+index ae2e4a8..3e0839b 100644
+--- a/bridge/static/css/site.css
++++ b/bridge/static/css/site.css
+@@ -37,8 +37,8 @@ body > nav {
+   top: 0;
+   z-index: 10;
+   backdrop-filter: blur(20px);
+-  background: rgba(15, 21, 30, 0.6);
+-  border-bottom: 1px solid rgba(112, 199, 186, 0.18);
++  background: var(--nav-bg, rgba(15, 21, 30, 0.6));
++  border-bottom: 1px solid var(--nav-border, rgba(112, 199, 186, 0.18));
+ }
+ 
+ body::before,
+@@ -120,7 +120,7 @@ body::after {
+ .bg-surface-1:hover,
+ .bg-surface-2:hover {
+   transform: translateY(-1px);
+-  box-shadow: 0 26px 70px rgba(5, 12, 20, 0.52);
++  box-shadow: var(--shadow-hover, 0 26px 70px rgba(5, 12, 20, 0.52));
+ }
+ 
+ .border-card {
+@@ -163,7 +163,7 @@ tbody tr {
+ }
+ 
+ tbody tr:hover {
+-  background: rgba(112, 199, 186, 0.06);
++  background: var(--row-hover, rgba(112, 199, 186, 0.06));
+ }
+ 
+ .table-wrap {
+@@ -250,3 +250,132 @@ pre#raw {
+ ::-webkit-scrollbar-track { background: var(--bg-1); }
+ ::-webkit-scrollbar-thumb { background: var(--kaspa-primary); border-radius: 4px; }
+ ::-webkit-scrollbar-thumb:hover { background: var(--kaspa-accent); }
++
++/* ---- Same dark look on every OS and browser ----
++   Without these, Windows draws dropdown lists, scrollbars, date pickers and
++   autofilled inputs in light system colors, while macOS styles them differently. */
++html {
++  background-color: var(--bg-gradient-start);
++  scrollbar-color: var(--kaspa-primary) var(--bg-1);
++}
++body { -moz-osx-font-smoothing: grayscale; }
++select, input, textarea, button { color-scheme: dark; font-family: inherit; }
++select option, select optgroup { background-color: var(--input-bg); color: var(--text-strong); }
++input:-webkit-autofill,
++input:-webkit-autofill:hover,
++input:-webkit-autofill:focus {
++  -webkit-text-fill-color: var(--text-strong);
++  -webkit-box-shadow: 0 0 0 1000px var(--input-bg) inset;
++  caret-color: var(--text-strong);
++  transition: background-color 9999s ease-out 0s;
++}
++
++/* =========================================================================
++   Themes: Dark (default), Light, Kaspa. Chosen from the nav dropdown and
++   stored in the browser (localStorage "ks_bridge_theme").
++   Tailwind's white/gray text classes are mapped to theme variables so the
++   same markup works in every theme.
++   ========================================================================= */
++html[data-theme] {
++  --text-strong: #ffffff;
++  --text-soft: #d1d5db;
++  --text-dim: #9ca3af;
++  --text-faint: #6b7280;
++  --chart-grid: #1f2937;
++  --chart-hole: #0b1220;
++  --input-bg: #141c26;
++  --warn: #fde047;
++  --warn-strong: #facc15;
++  --bad: #f87171;
++  --good: #4ade80;
++  color-scheme: dark;
++}
++
++html[data-theme="light"] {
++  --kaspa-primary: #138577;
++  --kaspa-accent: #0c9c86;
++  --bg-gradient-start: #eef3f5;
++  --bg-gradient-mid: #e1ebee;
++  --text-primary: #0f172a;
++  --text-secondary: #475569;
++  --card-border: rgba(19, 133, 119, 0.22);
++  --border-strong: rgba(19, 133, 119, 0.40);
++  --surface-1: rgba(255, 255, 255, 0.72);
++  --surface-2: rgba(255, 255, 255, 0.90);
++  --shadow-soft: 0 14px 40px rgba(15, 23, 42, 0.08);
++  --shadow-hover: 0 18px 48px rgba(15, 23, 42, 0.12);
++  --nav-bg: rgba(255, 255, 255, 0.75);
++  --nav-border: rgba(19, 133, 119, 0.20);
++  --row-hover: rgba(19, 133, 119, 0.07);
++  --text-strong: #0f172a;
++  --text-soft: #334155;
++  --text-dim: #5b6b7c;
++  --text-faint: #7b8794;
++  --chart-grid: #d5e0e4;
++  --chart-hole: #ffffff;
++  --input-bg: #ffffff;
++  --warn: #a16207;
++  --warn-strong: #854d0e;
++  --bad: #dc2626;
++  --good: #15803d;
++  color-scheme: light;
++}
++
++html[data-theme="kaspa"] {
++  --kaspa-primary: #49eacb;
++  --kaspa-accent: #70c7ba;
++  --bg-gradient-start: #062724;
++  --bg-gradient-mid: #0b3b36;
++  --text-primary: #eafffb;
++  --text-secondary: #a6dcd3;
++  --card-border: rgba(73, 234, 203, 0.30);
++  --border-strong: rgba(73, 234, 203, 0.55);
++  --surface-1: rgba(7, 48, 44, 0.62);
++  --surface-2: rgba(9, 58, 53, 0.80);
++  --shadow-soft: 0 22px 60px rgba(0, 20, 18, 0.45);
++  --shadow-hover: 0 26px 70px rgba(0, 20, 18, 0.55);
++  --nav-bg: rgba(6, 39, 36, 0.70);
++  --nav-border: rgba(73, 234, 203, 0.25);
++  --row-hover: rgba(73, 234, 203, 0.08);
++  --text-strong: #f0fffc;
++  --text-soft: #cdeee8;
++  --text-dim: #8fcfc4;
++  --text-faint: #6fb0a6;
++  --chart-grid: #165249;
++  --chart-hole: #062724;
++  --input-bg: #0b3b36;
++}
++
++html[data-theme] body { color: var(--text-primary); }
++html[data-theme] .text-white { color: var(--text-strong); }
++html[data-theme] .text-gray-200,
++html[data-theme] .text-gray-300 { color: var(--text-soft); }
++html[data-theme] .text-gray-400 { color: var(--text-dim); }
++html[data-theme] .text-gray-500 { color: var(--text-faint); }
++html[data-theme] .placeholder-gray-400::placeholder { color: var(--text-dim); }
++html[data-theme] .text-yellow-300,
++html[data-theme] .text-yellow-400 { color: var(--warn); }
++html[data-theme] .hover\:text-yellow-200:hover { color: var(--warn-strong); }
++html[data-theme] .text-red-400 { color: var(--bad); }
++html[data-theme] .text-green-400 { color: var(--good); }
++/* Text on solid Kaspa-colored buttons stays white in every theme */
++html[data-theme] .bg-kaspa-primary.text-white,
++html[data-theme] .bg-kaspa-primary .text-white { color: #ffffff; }
++html[data-theme="kaspa"] .bg-kaspa-primary.text-white,
++html[data-theme="kaspa"] .bg-kaspa-primary .text-white { color: #062724; }
++html[data-theme="light"] .loader { border-color: rgba(15, 23, 42, 0.10); border-top-color: var(--kaspa-primary); }
++html[data-theme="light"] body::before,
++html[data-theme="light"] body::after { opacity: 0.30; }
++
++/* Theme dropdown in the nav */
++.theme-select {
++  background-color: var(--surface-2);
++  color: var(--text-strong);
++  border: 1px solid var(--border);
++}
++.theme-select:hover,
++.theme-select:focus { border-color: var(--kaspa-primary); outline: none; }
++
++/* Best difficulty bars */
++.bd-track { background: var(--chart-grid); border-radius: 9999px; height: 6px; overflow: hidden; }
++.bd-fill { background: linear-gradient(90deg, var(--kaspa-accent), var(--kaspa-primary)); height: 100%; border-radius: 9999px; }
+diff --git a/bridge/static/index.html b/bridge/static/index.html
+index 2b6ee57..9173206 100644
+--- a/bridge/static/index.html
++++ b/bridge/static/index.html
+@@ -3,6 +3,15 @@
+ <head>
+   <meta charset="utf-8" />
+   <meta name="viewport" content="width=device-width, initial-scale=1" />
++  <meta name="color-scheme" content="dark light" />
++  <script>
++    (function () {
++      var t = 'dark';
++      try { t = localStorage.getItem('ks_bridge_theme') || 'dark'; } catch (e) {}
++      if (['dark', 'light', 'kaspa'].indexOf(t) < 0) t = 'dark';
++      document.documentElement.setAttribute('data-theme', t);
++    })();
++  </script>
+   <title>ZKas Dual Mining</title>
+   <script src="https://cdn.tailwindcss.com"></script>
+   <link rel="preconnect" href="https://fonts.googleapis.com">
+@@ -23,6 +32,14 @@
+             <div class="loader" id="status-loader"></div>
+             <span id="status-text" class="status-dot status-dot--loading" title="Loading"></span>
+           </div>
++          <label class="flex items-center gap-2">
++            <span class="hidden lg:inline text-xs text-gray-400">Theme</span>
++            <select id="themeSelect" aria-label="Color theme" class="theme-select rounded-lg px-2 py-1.5 sm:px-3 sm:py-2 text-xs sm:text-sm font-medium">
++              <option value="dark">Dark</option>
++              <option value="light">Light</option>
++              <option value="kaspa">Kaspa</option>
++            </select>
++          </label>
+           <div class="flex items-center gap-2 sm:gap-3">
+             <div class="bg-surface-2 border border-card px-2 py-1.5 sm:px-4 sm:py-2 rounded-lg text-xs sm:text-sm">
+               <div class="text-[10px] sm:text-xs text-gray-400">Server Time</div>
+@@ -87,8 +104,8 @@
+   </nav>
+ 
+   <div class="container mx-auto px-4 py-8">
+-    <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start mb-8">
+-      <div class="xl:col-span-6 space-y-6">
++    <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start xl:items-stretch mb-8">
++      <div class="xl:col-span-6 flex flex-col gap-6 min-w-0">
+         <div class="bg-surface-1 rounded-lg p-6 border border-card">
+           <div class="flex items-center justify-between gap-4 mb-4">
+             <h3 class="text-lg font-semibold kaspa-primary">Status</h3>
+@@ -115,7 +132,7 @@
+           </div>
+         </div>
+ 
+-        <div class="bg-surface-1 rounded-lg p-6 border border-card">
++        <div class="bg-surface-1 rounded-lg p-6 border border-card flex flex-col xl:flex-1 min-h-0">
+         <div class="flex items-center justify-between gap-4 mb-4">
+           <h3 class="text-lg font-semibold kaspa-primary">Metrics</h3>
+           <button type="button" class="bg-surface-2 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary flex items-center gap-2" data-collapsible-toggle="metrics" aria-expanded="true">
+@@ -124,6 +141,20 @@
+           </button>
+         </div>
+ 
++        <div id="mergedSettings" class="mb-4 bg-surface-2 border border-card rounded-lg px-4 py-3">
++          <div class="flex items-center justify-between gap-3 flex-wrap">
++            <div class="text-gray-400 text-sm">Merged mining <span class="text-xs text-gray-500">(KAS payout address)</span></div>
++            <div id="mergedStatus" class="text-xs font-semibold">-</div>
++          </div>
++          <div id="mergedActive" class="mt-1 text-xs text-gray-400 break-all"></div>
++          <div class="mt-2 flex items-center gap-2">
++            <input id="mergedPayInput" type="text" placeholder="kaspa:... (where KAS block rewards go)" autocomplete="off" spellcheck="false"
++              class="w-full px-4 py-2 bg-surface-1 border border-card rounded-lg text-white placeholder-gray-400 focus:outline-none focus:border-kaspa-primary" />
++            <button id="mergedPaySave" type="button" class="bg-kaspa-primary hover-bg-kaspa-primary px-4 py-2 rounded-lg text-sm font-medium text-white whitespace-nowrap">Save</button>
++          </div>
++          <div id="mergedMsg" class="mt-2 text-xs text-gray-400">Saving restarts the bridge (miners reconnect within a few seconds).</div>
++        </div>
++
+         <div class="pt-2">
+           <label class="text-gray-400">ZKAS wallet search</label>
+           <div class="mt-1 flex items-center gap-2">
+@@ -148,14 +179,48 @@
+           <div id="kasWalletSummary" class="mt-3 hidden bg-surface-2 border border-card rounded-lg px-4 py-3"></div>
+         </div>
+ 
+-        <div class="text-sm text-gray-300 space-y-2" data-collapsible-body="metrics">
+-          <div>Prometheus endpoint: <a class="kaspa-primary" href="metrics" target="_blank">metrics</a></div>
+-          <div>JSON stats endpoint: <code class="text-white">/api/stats</code></div>
++        <div data-collapsible-body="metrics" class="flex flex-col xl:flex-1 min-h-0">
++          <div class="mt-5 flex flex-col xl:flex-1 min-h-0">
++            <div class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3 mb-3">
++              <div class="min-w-0">
++                <div class="text-gray-400 text-sm">KAS Market</div>
++                <div class="flex items-baseline gap-3 flex-wrap">
++                  <span id="marketPrice" class="text-2xl font-semibold text-white tabular-nums">-</span>
++                  <span id="marketChange" class="text-sm font-semibold tabular-nums"></span>
++                </div>
++              </div>
++              <div class="flex items-center gap-2">
++                <button type="button" data-market-range="1" class="bg-surface-2 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">1D</button>
++                <button type="button" data-market-range="7" class="bg-surface-2 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">7D</button>
++                <button type="button" data-market-range="30" class="bg-surface-2 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">30D</button>
++              </div>
++            </div>
++            <div class="grid grid-cols-2 gap-3 mb-3 text-sm">
++              <div class="bg-surface-2 border border-card rounded-lg px-3 py-2">
++                <div class="text-xs text-gray-400">Low</div>
++                <div id="marketLow" class="text-white font-semibold tabular-nums">-</div>
++              </div>
++              <div class="bg-surface-2 border border-card rounded-lg px-3 py-2">
++                <div class="text-xs text-gray-400">High</div>
++                <div id="marketHigh" class="text-white font-semibold tabular-nums">-</div>
++              </div>
++            </div>
++            <div id="marketChartWrap" class="relative w-full xl:flex-1" style="min-height:220px">
++              <div id="marketChart" class="absolute inset-0"></div>
++              <div id="marketTooltip" class="hidden absolute pointer-events-none bg-surface-2 border border-card rounded-lg px-3 py-1.5 text-xs whitespace-nowrap" style="z-index:2"></div>
++            </div>
++            <div id="marketSource" class="mt-2 text-xs text-gray-500">Price data: CoinGecko</div>
++          </div>
++          <div class="mt-5 text-sm text-gray-300 space-y-2">
++            <div>Prometheus endpoint: <a class="kaspa-primary" href="metrics" target="_blank">metrics</a></div>
++            <div>JSON stats endpoint: <code class="text-white">/api/stats</code></div>
++          </div>
+         </div>
+       </div>
+       </div>
+ 
+-      <div class="bg-surface-2 rounded-lg p-6 border border-card xl:col-span-6">
++      <div class="xl:col-span-6 flex flex-col gap-6 min-w-0">
++      <div class="bg-surface-2 rounded-lg p-6 border border-card">
+         <div class="flex items-center justify-between gap-4 mb-4">
+           <h3 class="text-lg font-semibold kaspa-primary">ZKAS Blocks by Worker</h3>
+           <div class="flex items-center gap-3">
+@@ -177,8 +242,158 @@
+           </div>
+         </div>
+       </div>
++
++      <div class="bg-surface-2 rounded-lg p-6 border border-card flex flex-col xl:flex-1 min-h-0">
++        <div class="flex items-center justify-between gap-4 mb-4">
++          <div class="min-w-0">
++            <h3 class="text-lg font-semibold kaspa-primary">Best Difficulty</h3>
++            <div id="bestDiffScope" class="text-xs text-gray-400">This round, since the last ZKAS block found</div>
++          </div>
++          <button type="button" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary flex items-center gap-2" data-collapsible-toggle="bestDiff" aria-expanded="true">
++            <svg class="h-4 w-4 transition-transform" data-collapsible-icon="bestDiff" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 10.94l3.71-3.71a.75.75 0 1 1 1.06 1.06l-4.24 4.24a.75.75 0 0 1-1.06 0L5.21 8.29a.75.75 0 0 1 .02-1.08z" clip-rule="evenodd"/></svg>
++            <span data-collapsible-label="bestDiff">Collapse</span>
++          </button>
++        </div>
++        <div data-collapsible-body="bestDiff" class="flex flex-col xl:flex-1 min-h-0">
++          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-3 text-sm">
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2 min-w-0">
++              <div class="text-xs text-gray-400">Best this round</div>
++              <div id="bestDiffValue" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2 min-w-0">
++              <div class="text-xs text-gray-400">Of network difficulty</div>
++              <div id="bestDiffPct" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2 min-w-0">
++              <div class="text-xs text-gray-400">Round time</div>
++              <div id="bestDiffRound" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2 min-w-0">
++              <div class="text-xs text-gray-400">Found by</div>
++              <div id="bestDiffWorker" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++          </div>
++          <div class="bd-track mb-4" title="Best share difficulty as a share of the network difficulty (100% = a block)"><div id="bestDiffBar" class="bd-fill" style="width:0%"></div></div>
++          <div id="bestDiffChartWrap" class="relative w-full xl:flex-1" style="min-height:200px">
++            <div id="bestDiffChart" class="absolute inset-0"></div>
++            <div id="bestDiffTooltip" class="hidden absolute pointer-events-none bg-surface-1 border border-card rounded-lg px-3 py-1.5 text-xs whitespace-nowrap"></div>
++          </div>
++          <div class="mt-4">
++            <div class="text-xs text-gray-400 mb-2">Best per worker this round</div>
++            <div id="bestDiffWorkers" class="space-y-2 text-sm"></div>
++          </div>
++          <div id="bestDiffPast" class="mt-4 text-xs text-gray-400"></div>
++        </div>
++      </div>
++      </div>
+     </div>
+ 
++    <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8">
++        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
++          <div>
++            <h3 class="text-lg font-semibold kaspa-primary">Hashrate</h3>
++            <div id="hashrateScope" class="text-xs text-gray-400">All workers</div>
++          </div>
++          <div class="flex items-center gap-2 flex-wrap">
++            <button type="button" data-hashrate-range="1" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">1H</button>
++            <button type="button" data-hashrate-range="6" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">6H</button>
++            <button type="button" data-hashrate-range="24" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">24H</button>
++            <button type="button" data-hashrate-range="168" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">7D</button>
++            <button type="button" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary flex items-center gap-2" data-collapsible-toggle="hashrate" aria-expanded="true">
++              <svg class="h-4 w-4 transition-transform" data-collapsible-icon="hashrate" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 10.94l3.71-3.71a.75.75 0 1 1 1.06 1.06l-4.24 4.24a.75.75 0 0 1-1.06 0L5.21 8.29a.75.75 0 0 1 .02-1.08z" clip-rule="evenodd"/></svg>
++              <span data-collapsible-label="hashrate" class="hidden sm:inline">Collapse</span>
++            </button>
++          </div>
++        </div>
++        <div data-collapsible-body="hashrate">
++          <div class="grid grid-cols-3 gap-3 mb-4 text-sm">
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2">
++              <div class="text-xs text-gray-400">Current</div>
++              <div id="hashrateNow" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2">
++              <div class="text-xs text-gray-400">Average</div>
++              <div id="hashrateAvg" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2">
++              <div class="text-xs text-gray-400">Peak</div>
++              <div id="hashratePeak" class="text-white font-semibold tabular-nums truncate">-</div>
++            </div>
++          </div>
++          <div class="relative">
++            <div id="hashrateChart" class="w-full" style="min-height:240px"></div>
++            <div id="hashrateTooltip" class="hidden absolute pointer-events-none bg-surface-1 border border-card rounded-lg px-3 py-1.5 text-xs whitespace-nowrap"></div>
++          </div>
++        </div>
++      </div>
++
++    <div class="bg-surface-2 rounded-lg p-6 border border-card mb-8 xl:col-span-12">
++        <div class="flex items-center justify-between gap-4 mb-4">
++          <h3 class="text-lg font-semibold kaspa-primary">Workers</h3>
++          <div class="flex items-center gap-3">
++            <button type="button" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary flex items-center gap-2" data-collapsible-toggle="workers" aria-expanded="true">
++              <svg class="h-4 w-4 transition-transform" data-collapsible-icon="workers" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 10.94l3.71-3.71a.75.75 0 1 1 1.06 1.06l-4.24 4.24a.75.75 0 0 1-1.06 0L5.21 8.29a.75.75 0 0 1 .02-1.08z" clip-rule="evenodd"/></svg>
++              <span data-collapsible-label="workers">Collapse</span>
++            </button>
++            <button id="downloadWorkersCsv" type="button" class="hidden bg-surface-1 border border-card px-4 py-2 rounded-lg text-sm font-medium text-white hover:border-kaspa-primary">Download CSV</button>
++          </div>
++        </div>
++        <div data-collapsible-body="workers">
++          <div id="workerChartsArea" class="hidden mb-5">
++            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
++              <div class="text-sm text-gray-400">Worker charts <span class="text-xs text-gray-500">(turn on with the chart button in a worker's row)</span></div>
++              <div class="flex items-center gap-2 flex-wrap">
++                <button type="button" data-worker-chart-range="1" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">1H</button>
++                <button type="button" data-worker-chart-range="6" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">6H</button>
++                <button type="button" data-worker-chart-range="24" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">24H</button>
++                <button type="button" id="workerChartsCloseAll" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">Hide all</button>
++              </div>
++            </div>
++            <div id="workerChartCards" class="space-y-4"></div>
++          </div>
++          <div class="sm:hidden text-xs text-gray-400 mb-2">Tip: swipe sideways to see all columns, or tap a row to view full details.</div>
++          <div class="table-wrap" data-workers-table>
++            <table class="min-w-[1400px] w-max text-sm">
++              <colgroup>
++                <col style="width: 4.5rem;" />
++                <col style="width: 6.5rem;" />
++                <col style="width: 9rem;" />
++                <col />
++                <col style="width: 9rem;" />
++                <col style="width: 7rem;" />
++                <col style="width: 4.5rem;" />
++                <col style="width: 4.5rem;" />
++                <col style="width: 4.5rem;" />
++                <col style="width: 4.5rem;" />
++                <col style="width: 4.5rem;" />
++                <col style="width: 5rem;" />
++                <col style="width: 8rem;" />
++                <col style="width: 8rem;" />
++              </colgroup>
++              <thead class="text-gray-400">
++                <tr class="border-b border-card">
++                  <th class="text-left py-2 pr-3" title="Show charts for a worker">Charts</th>
++                  <th class="text-left py-2 pr-3">Instance</th>
++                  <th class="text-left py-2 pr-3">Worker</th>
++                  <th class="text-left py-2 pr-3">Wallet</th>
++                  <th class="text-left py-2 pr-3">Hashrate (GH/s)</th>
++                  <th class="text-left py-2 pr-3">Difficulty</th>
++                  <th class="text-left py-2 pr-3">Shares</th>
++                  <th class="text-left py-2 pr-3">Stale</th>
++                  <th class="text-left py-2 pr-3">Invalid</th>
++                  <th class="text-left py-2 pr-3">ZKAS Blocks</th>
++                  <th class="text-left py-2 pr-3">KAS Blocks</th>
++                  <th class="text-left py-2 pr-3">Status</th>
++                  <th class="text-left py-2 pr-3">Last Seen</th>
++                  <th class="text-left py-2 pr-3">Session Uptime</th>
++                </tr>
++              </thead>
++              <tbody id="workersBody" class="text-gray-200"></tbody>
++            </table>
++          </div>
++        </div>
++      </div>
++
+     <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8 xl:col-span-12">
+         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
+           <h3 class="text-lg font-semibold kaspa-primary">Recent ZKAS Blocks</h3>
+@@ -199,7 +414,7 @@
+                 <svg class="h-3.5 w-3.5 sm:h-4 sm:w-4 transition-transform" data-collapsible-icon="recentBlocks" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 10.94l3.71-3.71a.75.75 0 1 1 1.06 1.06l-4.24 4.24a.75.75 0 0 1-1.06 0L5.21 8.29a.75.75 0 0 1 .02-1.08z" clip-rule="evenodd"/></svg>
+                 <span data-collapsible-label="recentBlocks" class="hidden sm:inline">Collapse</span>
+               </button>
+-              <button id="downloadBlocksCsv" type="button" class="flex-1 sm:flex-none bg-surface-1 border border-card px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-medium text-white hover:border-kaspa-primary whitespace-nowrap">Download CSV</button>
++              <button id="downloadBlocksCsv" type="button" class="hidden flex-1 sm:flex-none bg-surface-1 border border-card px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-medium text-white hover:border-kaspa-primary whitespace-nowrap">Download CSV</button>
+             </div>
+           </div>
+         </div>
+@@ -239,7 +454,7 @@
+           <h3 class="text-lg font-semibold kaspa-primary">Recent KAS Blocks</h3>
+           <p class="text-xs text-gray-400 mt-1">Accepted by the configured Kaspa node. Reward appears only when the parent RPC can verify the later DAG payout.</p>
+         </div>
+-        <button id="downloadKasBlocksCsv" type="button" class="bg-surface-1 border border-card px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-medium text-white hover:border-kaspa-primary">Download CSV</button>
++        <button id="downloadKasBlocksCsv" type="button" class="hidden bg-surface-1 border border-card px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-medium text-white hover:border-kaspa-primary">Download CSV</button>
+       </div>
+       <div class="sm:hidden text-xs text-gray-400 mb-2">Swipe sideways for all fields, or tap a row for details.</div>
+       <div class="table-wrap">
+@@ -267,58 +482,6 @@
+       </div>
+     </div>
+ 
+-    <div class="bg-surface-2 rounded-lg p-6 border border-card mb-8 xl:col-span-12">
+-        <div class="flex items-center justify-between gap-4 mb-4">
+-          <h3 class="text-lg font-semibold kaspa-primary">Workers</h3>
+-          <div class="flex items-center gap-3">
+-            <button type="button" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary flex items-center gap-2" data-collapsible-toggle="workers" aria-expanded="true">
+-              <svg class="h-4 w-4 transition-transform" data-collapsible-icon="workers" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 10.94l3.71-3.71a.75.75 0 1 1 1.06 1.06l-4.24 4.24a.75.75 0 0 1-1.06 0L5.21 8.29a.75.75 0 0 1 .02-1.08z" clip-rule="evenodd"/></svg>
+-              <span data-collapsible-label="workers">Collapse</span>
+-            </button>
+-            <button id="downloadWorkersCsv" type="button" class="bg-surface-1 border border-card px-4 py-2 rounded-lg text-sm font-medium text-white hover:border-kaspa-primary">Download CSV</button>
+-          </div>
+-        </div>
+-        <div data-collapsible-body="workers">
+-          <div class="sm:hidden text-xs text-gray-400 mb-2">Tip: swipe sideways to see all columns, or tap a row to view full details.</div>
+-          <div class="table-wrap" data-workers-table>
+-            <table class="min-w-[1400px] w-max text-sm">
+-              <colgroup>
+-                <col style="width: 6.5rem;" />
+-                <col style="width: 9rem;" />
+-                <col />
+-                <col style="width: 9rem;" />
+-                <col style="width: 7rem;" />
+-                <col style="width: 4.5rem;" />
+-                <col style="width: 4.5rem;" />
+-                <col style="width: 4.5rem;" />
+-                <col style="width: 4.5rem;" />
+-                <col style="width: 4.5rem;" />
+-                <col style="width: 5rem;" />
+-                <col style="width: 8rem;" />
+-                <col style="width: 8rem;" />
+-              </colgroup>
+-              <thead class="text-gray-400">
+-                <tr class="border-b border-card">
+-                  <th class="text-left py-2 pr-3">Instance</th>
+-                  <th class="text-left py-2 pr-3">Worker</th>
+-                  <th class="text-left py-2 pr-3">Wallet</th>
+-                  <th class="text-left py-2 pr-3">Hashrate (GH/s)</th>
+-                  <th class="text-left py-2 pr-3">Difficulty</th>
+-                  <th class="text-left py-2 pr-3">Shares</th>
+-                  <th class="text-left py-2 pr-3">Stale</th>
+-                  <th class="text-left py-2 pr-3">Invalid</th>
+-                  <th class="text-left py-2 pr-3">ZKAS Blocks</th>
+-                  <th class="text-left py-2 pr-3">KAS Blocks</th>
+-                  <th class="text-left py-2 pr-3">Status</th>
+-                  <th class="text-left py-2 pr-3">Last Seen</th>
+-                  <th class="text-left py-2 pr-3">Session Uptime</th>
+-                </tr>
+-              </thead>
+-              <tbody id="workersBody" class="text-gray-200"></tbody>
+-            </table>
+-          </div>
+-        </div>
+-      </div>
+     </div>
+   </div>
+ 
+@@ -339,6 +502,12 @@
+   </div>
+ 
+   <script src="static/js/dashboard.js"></script>
++  <script src="static/js/hashrate-chart.js"></script>
++  <script src="static/js/best-difficulty.js"></script>
++  <script src="static/js/market-chart.js"></script>
++  <script src="static/js/worker-charts.js"></script>
++  <script src="static/js/merged-settings.js"></script>
++  <script src="static/js/theme.js"></script>
+ 
+   <div id="toast" class="hidden fixed right-4 top-4 z-50 bg-surface-1 border border-card px-4 py-2 rounded-lg text-sm text-white"></div>
+ </body>
+diff --git a/bridge/static/js/best-difficulty.js b/bridge/static/js/best-difficulty.js
+new file mode 100644
+index 0000000..0a67f04
+--- /dev/null
++++ b/bridge/static/js/best-difficulty.js
+@@ -0,0 +1,263 @@
++// Best Difficulty panel: the highest share difficulty reached this round
++// (since the last block this bridge found), compared with the network
++// difficulty. A share at or above the network difficulty is a block.
++// Data comes from /api/best_difficulty.
++(function initBestDifficulty() {
++  const FETCH_EVERY_MS = 15000;
++  const MIN_HEIGHT = 200;
++
++  const chartEl = document.getElementById('bestDiffChart');
++  const wrapEl = document.getElementById('bestDiffChartWrap') || chartEl;
++  const tipEl = document.getElementById('bestDiffTooltip');
++  if (!chartEl) return;
++
++  let data = null;
++  let lastKey = '';
++  let lastFetch = 0;
++  let inflight = false;
++  let layout = null;
++
++  const esc = (v) => (typeof escapeHtmlAttr === 'function'
++    ? escapeHtmlAttr(String(v ?? ''))
++    : String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
++  const fmtDiff = (d) => (typeof formatDifficulty === 'function' ? formatDifficulty(d) : Number(d).toExponential(2));
++  const fmtDur = (s) => (typeof formatUptime === 'function' ? formatUptime(s) : `${Math.round(s / 60)}m`);
++  const currentWallet = () => (typeof getWalletFilter === 'function' ? getWalletFilter() : '');
++  const networkDiff = () => {
++    const n = Number(window.ksLastStats && window.ksLastStats.networkDifficulty);
++    return Number.isFinite(n) && n > 0 ? n : 0;
++  };
++  const shortWallet = (w) => (w && w.length > 22 ? `${w.slice(0, 12)}…${w.slice(-6)}` : (w || ''));
++
++  function setText(id, text) {
++    const el = document.getElementById(id);
++    if (el) el.textContent = text;
++  }
++
++  function formatPct(p) {
++    if (!(p > 0)) return '0%';
++    if (p >= 100) return '100% (block)';
++    if (p >= 1) return `${p.toFixed(2)}%`;
++    if (p >= 0.001) return `${p.toFixed(4)}%`;
++    return `${p.toExponential(2)}%`;
++  }
++
++  function renderSummary() {
++    const net = networkDiff();
++    const best = data && data.best;
++    const wallet = currentWallet();
++    setText('bestDiffScope', wallet
++      ? 'This round, filtered by wallet search'
++      : 'This round, since the last block found');
++    setText('bestDiffValue', best ? fmtDiff(best.diff) : '-');
++    const pct = best && net ? (best.diff / net) * 100 : 0;
++    setText('bestDiffPct', best && net ? formatPct(pct) : '-');
++    const now = data ? Number(data.now) : 0;
++    setText('bestDiffRound', data && data.roundStart ? fmtDur(Math.max(0, now - Number(data.roundStart))) : '-');
++    setText('bestDiffWorker', best ? best.worker || '-' : '-');
++    const bar = document.getElementById('bestDiffBar');
++    if (bar) bar.style.width = `${Math.min(100, Math.max(pct > 0 ? 0.6 : 0, pct))}%`;
++  }
++
++  function renderWorkers() {
++    const el = document.getElementById('bestDiffWorkers');
++    if (!el) return;
++    const workers = (data && Array.isArray(data.workers)) ? data.workers.slice(0, 8) : [];
++    if (!workers.length) {
++      el.innerHTML = '<div class="text-gray-400">No shares yet this round.</div>';
++      return;
++    }
++    const top = workers[0].diff || 1;
++    el.innerHTML = workers.map((w) => `
++      <div>
++        <div class="flex items-baseline justify-between gap-3">
++          <div class="min-w-0 truncate"><span class="text-white font-medium">${esc(w.worker)}</span>
++            <span class="text-xs text-gray-500">${esc(shortWallet(w.wallet))}</span></div>
++          <div class="text-white tabular-nums shrink-0">${fmtDiff(w.diff)}</div>
++        </div>
++        <div class="bd-track mt-1"><div class="bd-fill" style="width:${Math.max(1, (w.diff / top) * 100).toFixed(1)}%"></div></div>
++      </div>`).join('');
++  }
++
++  function renderPast() {
++    const el = document.getElementById('bestDiffPast');
++    if (!el) return;
++    const past = (data && Array.isArray(data.pastRounds)) ? data.pastRounds.slice(0, 5) : [];
++    if (!past.length) { el.innerHTML = ''; return; }
++    el.innerHTML = `<div class="mb-2">Previous rounds (each ended with a block)</div>
++      <div class="space-y-1">${past.map((r) => `
++        <div class="flex items-baseline justify-between gap-3">
++          <span class="truncate">${esc(new Date(Number(r.end) * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))}
++            · ${esc(fmtDur(Math.max(0, Number(r.end) - Number(r.start))))}</span>
++          <span class="shrink-0"><span class="text-white tabular-nums">${fmtDiff(r.best)}</span> ${esc(r.worker)}</span>
++        </div>`).join('')}</div>`;
++  }
++
++  function renderChart() {
++    const width = wrapEl.clientWidth;
++    if (!width) return;
++    // The panel stretches to line up with the Metrics panel; the chart takes the spare height
++    const HEIGHT = Math.max(MIN_HEIGHT, wrapEl.clientHeight);
++    const prog = (data && Array.isArray(data.progression)) ? data.progression.filter((p) => Array.isArray(p) && p[1] > 0) : [];
++    const net = networkDiff();
++    if (!prog.length) {
++      layout = null;
++      chartEl.innerHTML = `<div class="flex items-center justify-center h-full text-sm text-gray-400 text-center px-4">
++        No shares yet this round. The chart starts with the first accepted share.</div>`;
++      return;
++    }
++
++    const pad = { l: 64, r: 12, t: 14, b: 26 };
++    const innerW = Math.max(10, width - pad.l - pad.r);
++    const innerH = HEIGHT - pad.t - pad.b;
++    const t0 = Number(data.roundStart) || prog[0][0];
++    const t1 = Math.max(Number(data.now) || prog[prog.length - 1][0], t0 + 60);
++    const best = prog[prog.length - 1][1];
++    const lo = Math.pow(10, Math.floor(Math.log10(prog[0][1] / 2)));
++    const hi = Math.pow(10, Math.ceil(Math.log10(Math.max(best, net || best) * 1.5)));
++    const lgLo = Math.log10(lo);
++    const lgHi = Math.max(Math.log10(hi), lgLo + 1);
++    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * innerW;
++    const y = (v) => pad.t + innerH - ((Math.log10(v) - lgLo) / (lgHi - lgLo)) * innerH;
++
++    // Step line: each new best holds until the next one, up to now
++    let d = `M${x(prog[0][0]).toFixed(1)},${y(prog[0][1]).toFixed(1)}`;
++    for (let i = 1; i < prog.length; i++) {
++      d += ` H${x(prog[i][0]).toFixed(1)} V${y(prog[i][1]).toFixed(1)}`;
++    }
++    d += ` H${x(t1).toFixed(1)}`;
++
++    let grid = '';
++    const decades = lgHi - lgLo;
++    const step = decades > 8 ? 2 : 1;
++    for (let e = Math.ceil(lgLo); e <= Math.floor(lgHi); e += step) {
++      const yy = y(Math.pow(10, e)).toFixed(1);
++      grid += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yy}" y2="${yy}" style="stroke:var(--chart-grid)" stroke-width="1"/>`;
++      grid += `<text x="${pad.l - 8}" y="${yy}" text-anchor="end" dominant-baseline="middle" style="fill:var(--text-dim)" font-size="11">${fmtDiff(Math.pow(10, e))}</text>`;
++    }
++    const ticks = Math.max(2, Math.min(5, Math.floor(innerW / 120)));
++    const span = t1 - t0;
++    for (let i = 0; i <= ticks; i++) {
++      const t = t0 + (span / ticks) * i;
++      const anchor = i === 0 ? 'start' : (i === ticks ? 'end' : 'middle');
++      const dt = new Date(t * 1000);
++      const label = span > 86400
++        ? dt.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit' })
++        : dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
++      grid += `<text x="${x(t).toFixed(1)}" y="${HEIGHT - 6}" text-anchor="${anchor}" style="fill:var(--text-dim)" font-size="11">${label}</text>`;
++    }
++
++    let netLine = '';
++    if (net > 0) {
++      const yn = y(net).toFixed(1);
++      netLine = `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yn}" y2="${yn}" style="stroke:var(--warn)" stroke-width="1.5" stroke-dasharray="6 4"/>
++        <text x="${width - pad.r}" y="${(Number(yn) - 5).toFixed(1)}" text-anchor="end" style="fill:var(--warn)" font-size="11">Network difficulty (block) ${fmtDiff(net)}</text>`;
++    }
++
++    const dots = prog.map((p) => `<circle cx="${x(p[0]).toFixed(1)}" cy="${y(p[1]).toFixed(1)}" r="2.5" style="fill:var(--kaspa-accent)"/>`).join('');
++
++    chartEl.innerHTML = `
++      <svg width="${width}" height="${HEIGHT}" viewBox="0 0 ${width} ${HEIGHT}" style="display:block">
++        ${grid}
++        ${netLine}
++        <path d="${d}" fill="none" style="stroke:var(--kaspa-primary)" stroke-width="2" stroke-linejoin="round"/>
++        ${dots}
++        <circle id="bestDiffDot" r="5" fill="none" style="stroke:var(--kaspa-accent)" stroke-width="2" visibility="hidden"/>
++      </svg>`;
++    layout = { x, y, pad, width, prog };
++  }
++
++  function render() {
++    renderSummary();
++    renderChart();
++    renderWorkers();
++    renderPast();
++  }
++
++  function onMove(evt) {
++    if (!layout || !tipEl) return;
++    const rect = wrapEl.getBoundingClientRect();
++    const px = evt.clientX - rect.left;
++    let best = null;
++    let bestDist = Infinity;
++    for (const p of layout.prog) {
++      const dist = Math.abs(layout.x(p[0]) - px);
++      if (dist < bestDist) { bestDist = dist; best = p; }
++    }
++    if (!best || bestDist > 40) { onLeave(); return; }
++    const cx = layout.x(best[0]);
++    const cy = layout.y(best[1]);
++    const dot = document.getElementById('bestDiffDot');
++    if (dot) { dot.setAttribute('cx', cx); dot.setAttribute('cy', cy); dot.setAttribute('visibility', 'visible'); }
++    const net = networkDiff();
++    tipEl.innerHTML = `<div class="font-semibold text-white tabular-nums">${fmtDiff(best[1])}${net ? ` · ${formatPct((best[1] / net) * 100)}` : ''}</div>
++      <div class="text-gray-400">New best at ${new Date(best[0] * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</div>`;
++    tipEl.classList.remove('hidden');
++    const tipW = tipEl.offsetWidth;
++    tipEl.style.left = `${Math.min(Math.max(cx - tipW / 2, 0), rect.width - tipW)}px`;
++    tipEl.style.top = `${Math.max(cy - 58, 0)}px`;
++  }
++
++  function onLeave() {
++    if (tipEl) tipEl.classList.add('hidden');
++    const dot = document.getElementById('bestDiffDot');
++    if (dot) dot.setAttribute('visibility', 'hidden');
++  }
++
++  async function load(force) {
++    const wallet = currentWallet();
++    const key = wallet;
++    const due = Date.now() - lastFetch >= FETCH_EVERY_MS;
++    if (inflight || (!force && key === lastKey && !due)) return;
++    inflight = true;
++    try {
++      const params = new URLSearchParams();
++      if (wallet) params.set('wallet', wallet);
++      const res = await fetch(`api/best_difficulty?${params}`, { cache: 'no-store' });
++      if (!res.ok) throw new Error(`HTTP ${res.status}`);
++      data = await res.json();
++      lastKey = key;
++      lastFetch = Date.now();
++      render();
++    } catch (e) {
++      lastFetch = Date.now();
++      layout = null;
++      chartEl.innerHTML = `<div class="flex items-center justify-center h-full text-sm text-gray-400">Best difficulty unavailable (${esc(e.message || e)}).</div>`;
++    } finally {
++      inflight = false;
++    }
++  }
++
++  chartEl.addEventListener('mousemove', onMove);
++  chartEl.addEventListener('mouseleave', onLeave);
++  chartEl.addEventListener('touchstart', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  chartEl.addEventListener('touchmove', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  chartEl.addEventListener('touchend', onLeave);
++
++  // Redraw when the panel changes size (window resize, the Metrics panel
++  // beside it growing, or the panel being expanded again).
++  let resizeTimer;
++  const scheduleRender = () => {
++    clearTimeout(resizeTimer);
++    resizeTimer = setTimeout(() => { if (data) renderChart(); }, 100);
++  };
++  if (typeof ResizeObserver === 'function') {
++    new ResizeObserver(scheduleRender).observe(wrapEl);
++  } else {
++    window.addEventListener('resize', scheduleRender);
++  }
++
++  // Refetch every 15 s or right away when the wallet search changes; keep the
++  // round timer and network line current in between.
++  let ticks = 0;
++  setInterval(() => {
++    if (document.hidden) return;
++    load(false);
++    ticks += 1;
++    if (data && ticks % 5 === 0) {
++      data.now = Number(data.now) + 10;
++      renderSummary();
++    }
++  }, 2000);
++  load(true);
++})();
+diff --git a/bridge/static/js/dashboard.js b/bridge/static/js/dashboard.js
+index c64ade2..ffea5e9 100644
+--- a/bridge/static/js/dashboard.js
++++ b/bridge/static/js/dashboard.js
+@@ -112,6 +112,8 @@ function formatDifficulty(d) {
+   const n = Number(d);
+   if (!Number.isFinite(n) || n <= 0) return '-';
+   // show in scientific-ish compact form similar to terminal
++  if (n >= 1e18) return `${(n/1e18).toFixed(2)}E`;
++  if (n >= 1e15) return `${(n/1e15).toFixed(2)}P`;
+   if (n >= 1e12) return `${(n/1e12).toFixed(2)}T`;
+   if (n >= 1e9) return `${(n/1e9).toFixed(2)}G`;
+   if (n >= 1e6) return `${(n/1e6).toFixed(2)}M`;
+@@ -613,11 +615,11 @@ function renderDonutChart(containerId, legendId, items, emptyMessage) {
+ 
+   container.innerHTML = `
+     <svg viewBox="0 0 42 42" width="256" height="256" style="width: 256px; height: 256px;" class="w-64 h-64">
+-      <circle r="${radius}" cx="21" cy="21" fill="transparent" stroke="#1f2937" stroke-width="6" pathLength="100" stroke-dasharray="100 0" />
++      <circle r="${radius}" cx="21" cy="21" fill="transparent" style="stroke:var(--chart-grid)" stroke-width="6" pathLength="100" stroke-dasharray="100 0" />
+       ${segments}
+-      <circle r="10" cx="21" cy="21" fill="#0b1220" />
+-      <text x="21" y="21" text-anchor="middle" dominant-baseline="central" fill="#ffffff" font-size="4" font-weight="600">${total}</text>
+-      <text x="21" y="26" text-anchor="middle" dominant-baseline="central" fill="#9ca3af" font-size="2.8">blocks</text>
++      <circle r="10" cx="21" cy="21" style="fill:var(--chart-hole)" />
++      <text x="21" y="21" text-anchor="middle" dominant-baseline="central" style="fill:var(--text-strong)" font-size="4" font-weight="600">${total}</text>
++      <text x="21" y="26" text-anchor="middle" dominant-baseline="central" style="fill:var(--text-dim)" font-size="2.8">blocks</text>
+     </svg>
+   `;
+ 
+@@ -700,12 +702,14 @@ function renderKasWalletSummary(stats, filter) {
+   const knownReward = blocks.reduce((sum, block) => sum + (Number(block.rewardSompi) || 0), 0);
+   el.classList.remove('hidden');
+   el.innerHTML = `
++    <div id="kasWalletBalance" class="mb-3 bg-surface-1 border border-card rounded-lg px-3 py-2">${walletBalanceHtml(f)}</div>
+     <div class="text-xs text-gray-400">KAS payout wallet</div>
+     <div class="text-sm text-white break-all">${escapeHtmlAttr(f)}</div>
+     <div class="mt-3 grid grid-cols-2 gap-3 text-sm">
+       <div class="bg-surface-1 border border-card rounded-lg px-3 py-2"><div class="text-xs text-gray-400">Accepted blocks</div><div class="text-white font-semibold">${blocks.length}</div></div>
+       <div class="bg-surface-1 border border-card rounded-lg px-3 py-2"><div class="text-xs text-gray-400">Known reward</div><div class="text-white font-semibold">${knownReward ? formatKasReward(knownReward) : 'Not reported'}</div></div>
+     </div>`;
++  ensureWalletBalance(f);
+ }
+ 
+ function renderKasBlocks(stats) {
+@@ -733,6 +737,148 @@ function renderKasBlocks(stats) {
+   }
+ }
+ 
++// ---- Wallet balance (full on-chain balance from the Kaspa node) ----
++const BALANCE_REFRESH_MS = 30000;
++const walletBalanceState = { address: '', data: null, error: '', fetchedAt: 0, inflight: false };
++
++function isFullKaspaAddress(value) {
++  return /^kaspa[a-z]*:[a-z0-9]{60,}$/.test(String(value || '').trim().toLowerCase());
++}
++
++function formatKasString(kas) {
++  // kas is an exact decimal string like "12345.67800000"
++  const [intPart, fracPart = ''] = String(kas).split('.');
++  const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
++  let frac = fracPart.replace(/0+$/, '');
++  if (frac.length < 2) frac = frac.padEnd(2, '0');
++  return `${grouped}.${frac}`;
++}
++
++function walletBalanceHtml(address) {
++  if (/^zkas[a-z]*:/i.test(String(address || '').trim())) {
++    return `<div class="text-xs text-gray-400">Balance</div>
++      <div class="text-sm text-gray-300">ZKAS balances are private (shielded). Rewards arrive as shielded notes to this address: open your ZKas wallet to see them.</div>`;
++  }
++  if (!isFullKaspaAddress(address)) {
++    return `<div class="text-xs text-gray-400">Balance</div>
++      <div class="text-sm text-gray-400">Search a full <span class="text-white">kaspa:</span> address to see its balance.</div>`;
++  }
++  const st = walletBalanceState;
++  if (st.address === address && st.data) {
++    const checked = new Date((Number(st.data.checkedAt) || 0) * 1000).toLocaleTimeString();
++    return `<div class="text-xs text-gray-400">Balance</div>
++      <div class="text-2xl font-semibold text-white tabular-nums break-all">${formatKasString(st.data.balanceKas)} <span class="text-base kaspa-primary">KAS</span></div>
++      ${walletUsdHtml(st.data.balanceKas)}
++      <div class="text-xs text-gray-500">Balance from your Kaspa node · checked ${escapeHtmlAttr(checked)}</div>`;
++  }
++  if (st.address === address && st.error) {
++    return `<div class="text-xs text-gray-400">Balance</div>
++      <div class="text-sm text-red-400">${escapeHtmlAttr(st.error)}</div>`;
++  }
++  return `<div class="text-xs text-gray-400">Balance</div>
++    <div class="text-sm text-gray-400">Checking balance…</div>`;
++}
++
++// ---- KAS price in USD (fetched by the browser; nothing about the wallet is sent) ----
++const PRICE_REFRESH_MS = 60000;
++const kasPriceState = { usd: null, source: '', fetchedAt: 0, inflight: false, error: '' };
++const KAS_PRICE_SOURCES = [
++  {
++    name: 'api.kaspa.org',
++    url: 'https://api.kaspa.org/info/price',
++    pick: (j) => Number(j && j.price),
++  },
++  {
++    name: 'CoinGecko',
++    url: 'https://api.coingecko.com/api/v3/simple/price?ids=kaspa&vs_currencies=usd',
++    pick: (j) => Number(j && j.kaspa && j.kaspa.usd),
++  },
++];
++
++async function ensureKasPrice(force = false) {
++  const st = kasPriceState;
++  if (st.inflight || (!force && st.fetchedAt && (Date.now() - st.fetchedAt) < PRICE_REFRESH_MS)) return;
++  st.inflight = true;
++  try {
++    for (const src of KAS_PRICE_SOURCES) {
++      try {
++        const ctrl = new AbortController();
++        const timer = setTimeout(() => ctrl.abort(), 8000);
++        const res = await fetch(src.url, { cache: 'no-store', signal: ctrl.signal });
++        clearTimeout(timer);
++        if (!res.ok) continue;
++        const usd = src.pick(await res.json());
++        if (Number.isFinite(usd) && usd > 0) {
++          st.usd = usd; st.source = src.name; st.error = '';
++          return;
++        }
++      } catch { /* try the next source */ }
++    }
++    st.error = 'USD price unavailable';
++  } finally {
++    st.fetchedAt = Date.now();
++    st.inflight = false;
++    for (const f of [getWalletFilter(), getKasWalletFilter()]) {
++      if (isFullKaspaAddress(f)) paintWalletBalance(f);
++    }
++  }
++}
++
++function formatUsd(value) {
++  const opts = { style: 'currency', currency: 'USD' };
++  if (Math.abs(value) < 1) opts.maximumFractionDigits = 4;
++  return value.toLocaleString(undefined, opts);
++}
++
++function walletUsdHtml(balanceKas) {
++  const st = kasPriceState;
++  const kas = Number(balanceKas);
++  if (st.usd && Number.isFinite(kas)) {
++    return `<div class="text-lg font-semibold text-gray-300 tabular-nums">≈ ${formatUsd(kas * st.usd)}</div>
++      <div class="text-xs text-gray-500">at ${formatUsd(st.usd)} per KAS · ${escapeHtmlAttr(st.source)}</div>`;
++  }
++  if (st.error) return `<div class="text-xs text-gray-500">${escapeHtmlAttr(st.error)}</div>`;
++  return `<div class="text-xs text-gray-500">Getting USD price…</div>`;
++}
++
++function paintWalletBalance(address) {
++  // The same balance can be shown in the ZKAS search (kaspa: typed there) and the KAS search
++  const zk = document.getElementById('walletBalance');
++  if (zk && getWalletFilter() === address) zk.innerHTML = walletBalanceHtml(address);
++  const kas = document.getElementById('kasWalletBalance');
++  if (kas && getKasWalletFilter() === address) kas.innerHTML = walletBalanceHtml(address);
++}
++
++async function ensureWalletBalance(address, force = false) {
++  if (!isFullKaspaAddress(address)) return;
++  ensureKasPrice();
++  const st = walletBalanceState;
++  const fresh = st.address === address && (Date.now() - st.fetchedAt) < BALANCE_REFRESH_MS;
++  if (st.inflight || (fresh && !force)) return;
++  if (st.address !== address) {
++    st.address = address; st.data = null; st.error = ''; st.fetchedAt = 0;
++  }
++  st.inflight = true;
++  try {
++    const res = await fetch(`api/balance?address=${encodeURIComponent(address)}`, { cache: 'no-store' });
++    let body = null;
++    try { body = await res.json(); } catch { body = null; }
++    if (st.address !== address) return; // search changed while waiting
++    if (res.ok && body && body.balanceKas != null) {
++      st.data = body; st.error = '';
++    } else {
++      st.error = (body && body.error) ? body.error : `Balance lookup failed (HTTP ${res.status})`;
++      if (res.status === 404) st.error = 'This bridge version has no balance lookup';
++    }
++  } catch (e) {
++    if (st.address === address) st.error = 'Could not reach the bridge to check the balance';
++  } finally {
++    st.fetchedAt = Date.now();
++    st.inflight = false;
++    paintWalletBalance(address);
++  }
++}
++
+ function renderWalletSummary(stats, filter) {
+   const el = document.getElementById('walletSummary');
+   if (!el) return;
+@@ -756,6 +902,7 @@ function renderWalletSummary(stats, filter) {
+ 
+   el.classList.remove('hidden');
+   el.innerHTML = `
++    <div id="walletBalance" class="mb-3 bg-surface-1 border border-card rounded-lg px-3 py-2">${walletBalanceHtml(f)}</div>
+     <div class="flex items-start justify-between gap-4">
+       <div class="min-w-0">
+         <div class="text-xs text-gray-400">Wallet</div>
+@@ -784,6 +931,7 @@ function renderWalletSummary(stats, filter) {
+       </div>
+     </div>
+   `;
++  ensureWalletBalance(f);
+ }
+ 
+ const COLLAPSE_KEY = 'ks_bridge_collapsed_sections_v1';
+@@ -916,6 +1064,7 @@ async function refresh() {
+     } else {
+       setText('bridgeUptime', '-');
+     }
++    window.ksLastStats = mergedStats;
+     document.getElementById('networkDifficulty').textContent = formatDifficulty(mergedStats.networkDifficulty);
+     document.getElementById('networkBlockCount').textContent = mergedStats.networkBlockCount ?? '-';
+ 
+@@ -1434,6 +1583,7 @@ document.getElementById('refreshBtn').addEventListener('click', refresh);
+     const v = normalizeWalletFilter(input?.value);
+     setWalletFilter(v);
+     refresh();
++    ensureWalletBalance(v, true);
+   };
+ 
+   const doClear = () => {
+@@ -1458,7 +1608,11 @@ document.getElementById('refreshBtn').addEventListener('click', refresh);
+   const persisted = getKasWalletFilterFromStorage();
+   if (input) input.value = persisted;
+   setKasWalletFilter(persisted);
+-  const search = () => { setKasWalletFilter(input?.value); refresh(); };
++  const search = () => {
++    setKasWalletFilter(input?.value);
++    refresh();
++    ensureWalletBalance(normalizeWalletFilter(input?.value), true);
++  };
+   const clear = () => { if (input) input.value = ''; setKasWalletFilter(''); refresh(); };
+   searchBtn?.addEventListener('click', search);
+   clearBtn?.addEventListener('click', clear);
+diff --git a/bridge/static/js/hashrate-chart.js b/bridge/static/js/hashrate-chart.js
+new file mode 100644
+index 0000000..40d3506
+--- /dev/null
++++ b/bridge/static/js/hashrate-chart.js
+@@ -0,0 +1,210 @@
++// Hashrate chart: total (or wallet-filtered) hashrate recorded by the bridge
++// once a minute. Data comes from /api/hashrate_history.
++(function initHashrateChart() {
++  const RANGE_KEY = 'ks_bridge_hashrate_range_v1';
++  const FETCH_EVERY_MS = 60000;
++  const RANGES = { '1': '1H', '6': '6H', '24': '24H', '168': '7D' };
++
++  const chartEl = document.getElementById('hashrateChart');
++  const tipEl = document.getElementById('hashrateTooltip');
++  const rangeBtns = Array.from(document.querySelectorAll('[data-hashrate-range]'));
++  if (!chartEl) return;
++
++  let hours = '24';
++  try {
++    const saved = localStorage.getItem(RANGE_KEY);
++    if (saved && RANGES[saved]) hours = saved;
++  } catch { /* ignore */ }
++
++  let points = [];
++  let lastKey = '';
++  let lastFetch = 0;
++  let inflight = false;
++  let layout = null;
++
++  const fmtHs = (hs) => (typeof formatHashrateHs === 'function' ? formatHashrateHs(hs) : `${hs.toFixed(0)} H/s`);
++  const currentWallet = () => (typeof getWalletFilter === 'function' ? getWalletFilter() : '');
++
++  function setStat(id, text) {
++    const el = document.getElementById(id);
++    if (el) el.textContent = text;
++  }
++
++  function paintRangeButtons() {
++    for (const btn of rangeBtns) {
++      const active = btn.getAttribute('data-hashrate-range') === hours;
++      btn.classList.toggle('bg-kaspa-primary', active);
++      btn.classList.toggle('bg-surface-1', !active);
++    }
++  }
++
++  function timeLabel(tSec) {
++    const d = new Date(tSec * 1000);
++    const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
++    return hours === '168' ? `${d.toLocaleDateString([], { weekday: 'short' })} ${hm}` : hm;
++  }
++
++  function niceMax(v) {
++    if (!(v > 0)) return 1;
++    const exp = Math.pow(10, Math.floor(Math.log10(v)));
++    for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) {
++      if (m * exp >= v) return m * exp;
++    }
++    return 10 * exp;
++  }
++
++  function render() {
++    const width = chartEl.clientWidth;
++    if (!width) return; // collapsed / hidden
++    const height = 240;
++    const pad = { l: 78, r: 12, t: 12, b: 28 };
++    const innerW = Math.max(10, width - pad.l - pad.r);
++    const innerH = height - pad.t - pad.b;
++
++    const values = points.map(p => p[1]);
++    const nonZero = values.filter(v => v > 0);
++    const wallet = currentWallet();
++
++    setStat('hashrateNow', points.length ? fmtHs(values[values.length - 1]) : '-');
++    setStat('hashrateAvg', nonZero.length ? fmtHs(values.reduce((a, b) => a + b, 0) / values.length) : '-');
++    setStat('hashratePeak', nonZero.length ? fmtHs(Math.max(...values)) : '-');
++    setStat('hashrateScope', wallet ? 'Filtered by wallet search' : 'All workers');
++
++    if (points.length < 2) {
++      layout = null;
++      chartEl.innerHTML = `<div class="flex items-center justify-center text-sm text-gray-400" style="height:${height}px">
++        Collecting data. The bridge records hashrate once a minute, so the chart fills in over the next few minutes.</div>`;
++      return;
++    }
++    if (!nonZero.length) {
++      layout = null;
++      chartEl.innerHTML = `<div class="flex items-center justify-center text-sm text-gray-400 text-center px-4" style="height:${height}px">
++        ${wallet ? 'No hashrate recorded for this wallet in this time range.' : 'No hashrate recorded in this time range.'}</div>`;
++      return;
++    }
++
++    const t0 = points[0][0];
++    const t1 = Math.max(points[points.length - 1][0], t0 + 1);
++    const yMax = niceMax(Math.max(...values) * 1.05);
++    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * innerW;
++    const y = (v) => pad.t + innerH - (v / yMax) * innerH;
++
++    const linePts = points.map(p => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`);
++    const line = `M${linePts.join(' L')}`;
++    const area = `${line} L${x(t1).toFixed(1)},${y(0).toFixed(1)} L${x(t0).toFixed(1)},${y(0).toFixed(1)} Z`;
++
++    let grid = '';
++    for (let i = 0; i <= 4; i++) {
++      const v = (yMax / 4) * i;
++      const yy = y(v).toFixed(1);
++      grid += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yy}" y2="${yy}" style="stroke:var(--chart-grid)" stroke-width="1"/>`;
++      grid += `<text x="${pad.l - 8}" y="${yy}" text-anchor="end" dominant-baseline="middle" style="fill:var(--text-dim)" font-size="11">${i === 0 ? '0' : fmtHs(v)}</text>`;
++    }
++    const ticks = Math.max(2, Math.min(6, Math.floor(innerW / 110)));
++    for (let i = 0; i <= ticks; i++) {
++      const t = t0 + ((t1 - t0) / ticks) * i;
++      const anchor = i === 0 ? 'start' : (i === ticks ? 'end' : 'middle');
++      grid += `<text x="${x(t).toFixed(1)}" y="${height - 8}" text-anchor="${anchor}" style="fill:var(--text-dim)" font-size="11">${timeLabel(t)}</text>`;
++    }
++
++    chartEl.innerHTML = `
++      <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="display:block">
++        <defs>
++          <linearGradient id="hashrateFill" x1="0" y1="0" x2="0" y2="1">
++            <stop offset="0%" style="stop-color:var(--kaspa-primary)" stop-opacity="0.35"/>
++            <stop offset="100%" style="stop-color:var(--kaspa-primary)" stop-opacity="0.02"/>
++          </linearGradient>
++        </defs>
++        ${grid}
++        <path d="${area}" fill="url(#hashrateFill)"/>
++        <path d="${line}" fill="none" style="stroke:var(--kaspa-primary)" stroke-width="2" stroke-linejoin="round"/>
++        <line id="hashrateCursor" x1="0" x2="0" y1="${pad.t}" y2="${pad.t + innerH}" style="stroke:var(--kaspa-accent)" stroke-width="1" visibility="hidden"/>
++        <circle id="hashrateDot" r="4" style="fill:var(--kaspa-accent)" visibility="hidden"/>
++      </svg>`;
++    layout = { x, y, pad, innerW, t0, t1, width };
++  }
++
++  function onMove(evt) {
++    if (!layout || points.length < 2 || !tipEl) return;
++    const rect = chartEl.getBoundingClientRect();
++    const px = evt.clientX - rect.left;
++    if (px < layout.pad.l || px > layout.width - layout.pad.r) { onLeave(); return; }
++    const t = layout.t0 + ((px - layout.pad.l) / layout.innerW) * (layout.t1 - layout.t0);
++    let best = points[0];
++    for (const p of points) if (Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
++    const cx = layout.x(best[0]);
++    const cy = layout.y(best[1]);
++    const cursor = document.getElementById('hashrateCursor');
++    const dot = document.getElementById('hashrateDot');
++    if (cursor) { cursor.setAttribute('x1', cx); cursor.setAttribute('x2', cx); cursor.setAttribute('visibility', 'visible'); }
++    if (dot) { dot.setAttribute('cx', cx); dot.setAttribute('cy', cy); dot.setAttribute('visibility', 'visible'); }
++    const d = new Date(best[0] * 1000);
++    tipEl.innerHTML = `<div class="font-semibold text-white tabular-nums">${fmtHs(best[1])}</div>
++      <div class="text-gray-400">${d.toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}</div>`;
++    tipEl.classList.remove('hidden');
++    const tipW = tipEl.offsetWidth;
++    const left = Math.min(Math.max(cx - tipW / 2, 0), rect.width - tipW);
++    tipEl.style.left = `${left}px`;
++    tipEl.style.top = `${Math.max(cy - 58, 0)}px`;
++  }
++
++  function onLeave() {
++    if (tipEl) tipEl.classList.add('hidden');
++    for (const id of ['hashrateCursor', 'hashrateDot']) {
++      const el = document.getElementById(id);
++      if (el) el.setAttribute('visibility', 'hidden');
++    }
++  }
++
++  async function load(force) {
++    const wallet = currentWallet();
++    const key = `${hours}|${wallet}`;
++    const due = Date.now() - lastFetch >= FETCH_EVERY_MS;
++    if (inflight || (!force && key === lastKey && !due)) return;
++    inflight = true;
++    try {
++      const params = new URLSearchParams({ hours });
++      if (wallet) params.set('wallet', wallet);
++      const res = await fetch(`api/hashrate_history?${params}`, { cache: 'no-store' });
++      if (!res.ok) throw new Error(`HTTP ${res.status}`);
++      const body = await res.json();
++      points = Array.isArray(body.points) ? body.points.filter(p => Array.isArray(p) && p.length === 2) : [];
++      lastKey = key;
++      lastFetch = Date.now();
++      render();
++    } catch (e) {
++      lastFetch = Date.now();
++      chartEl.innerHTML = `<div class="flex items-center justify-center text-sm text-gray-400" style="height:240px">Hashrate history unavailable (${String(e.message || e)}).</div>`;
++    } finally {
++      inflight = false;
++    }
++  }
++
++  for (const btn of rangeBtns) {
++    btn.addEventListener('click', () => {
++      hours = btn.getAttribute('data-hashrate-range');
++      try { localStorage.setItem(RANGE_KEY, hours); } catch { /* ignore */ }
++      paintRangeButtons();
++      load(true);
++    });
++  }
++
++  chartEl.addEventListener('mousemove', onMove);
++  chartEl.addEventListener('mouseleave', onLeave);
++  chartEl.addEventListener('touchstart', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  chartEl.addEventListener('touchmove', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  chartEl.addEventListener('touchend', onLeave);
++
++  let resizeTimer;
++  window.addEventListener('resize', () => {
++    clearTimeout(resizeTimer);
++    resizeTimer = setTimeout(render, 150);
++  });
++  const toggle = document.querySelector('[data-collapsible-toggle="hashrate"]');
++  if (toggle) toggle.addEventListener('click', () => setTimeout(render, 60));
++
++  // Poll cheaply: refetch every minute, or right away when the range or wallet search changes.
++  setInterval(() => { if (!document.hidden) load(false); }, 2000);
++  paintRangeButtons();
++  load(true);
++})();
+diff --git a/bridge/static/js/market-chart.js b/bridge/static/js/market-chart.js
+new file mode 100644
+index 0000000..26242a3
+--- /dev/null
++++ b/bridge/static/js/market-chart.js
+@@ -0,0 +1,270 @@
++// KAS Market chart in the Metrics panel: KAS/USD price over 1D / 7D / 30D.
++// Fetched by the browser from CoinGecko's free keyless API (no wallet data is
++// sent). Each range is cached in this browser to stay well inside the free
++// rate limit, and the last good data is shown if a refresh fails.
++(function initMarketChart() {
++  const RANGE_KEY = 'ks_bridge_market_range_v1';
++  const CACHE_PREFIX = 'ks_bridge_market_cache_v1_';
++  const RANGES = { '1': '1D', '7': '7D', '30': '30D' };
++  // How long a cached range stays fresh
++  const TTL_MS = { '1': 5 * 60e3, '7': 30 * 60e3, '30': 60 * 60e3 };
++
++  const wrap = document.getElementById('marketChartWrap');
++  const chartEl = document.getElementById('marketChart');
++  const tipEl = document.getElementById('marketTooltip');
++  const rangeBtns = Array.from(document.querySelectorAll('[data-market-range]'));
++  if (!wrap || !chartEl) return;
++
++  let days = '7';
++  try {
++    const saved = localStorage.getItem(RANGE_KEY);
++    if (saved && RANGES[saved]) days = saved;
++  } catch { /* ignore */ }
++
++  let points = [];      // [[ms, usd], ...]
++  let fetchedAt = 0;
++  let stale = false;
++  let inflight = false;
++  let layout = null;
++
++  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
++
++  function fmtUsd(v) {
++    if (!Number.isFinite(v)) return '-';
++    const digits = v < 0.01 ? 6 : (v < 1 ? 4 : 2);
++    return v.toLocaleString(undefined, { style: 'currency', currency: 'USD', minimumFractionDigits: digits, maximumFractionDigits: digits });
++  }
++
++  function setText(id, text) {
++    const el = document.getElementById(id);
++    if (el) el.textContent = text;
++  }
++
++  function paintRangeButtons() {
++    for (const btn of rangeBtns) {
++      const active = btn.getAttribute('data-market-range') === days;
++      btn.classList.toggle('bg-kaspa-primary', active);
++      btn.classList.toggle('bg-surface-2', !active);
++    }
++  }
++
++  function readCache(d) {
++    try {
++      const raw = localStorage.getItem(CACHE_PREFIX + d);
++      if (!raw) return null;
++      const c = JSON.parse(raw);
++      return c && Array.isArray(c.prices) ? c : null;
++    } catch { return null; }
++  }
++
++  function writeCache(d, prices) {
++    try { localStorage.setItem(CACHE_PREFIX + d, JSON.stringify({ t: Date.now(), prices })); } catch { /* ignore */ }
++  }
++
++  function renderSummary() {
++    const changeEl = document.getElementById('marketChange');
++    if (!points.length) {
++      setText('marketPrice', '-');
++      setText('marketLow', '-');
++      setText('marketHigh', '-');
++      if (changeEl) changeEl.textContent = '';
++      return;
++    }
++    const values = points.map((p) => p[1]);
++    const first = values[0];
++    const last = values[values.length - 1];
++    setText('marketPrice', fmtUsd(last));
++    setText('marketLow', fmtUsd(Math.min(...values)));
++    setText('marketHigh', fmtUsd(Math.max(...values)));
++    if (changeEl) {
++      const pct = first > 0 ? ((last - first) / first) * 100 : 0;
++      changeEl.textContent = `${pct >= 0 ? '▲' : '▼'} ${Math.abs(pct).toFixed(2)}% (${RANGES[days]})`;
++      changeEl.style.color = pct >= 0 ? 'var(--good)' : 'var(--bad)';
++    }
++    const when = fetchedAt ? new Date(fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
++    setText('marketSource', `Price data: CoinGecko${when ? ` · updated ${when}` : ''}${stale ? ' · showing saved data, refresh failed' : ''}`);
++  }
++
++  function renderChart() {
++    const width = wrap.clientWidth;
++    const height = Math.max(200, wrap.clientHeight);
++    if (!width) return;
++    if (points.length < 2) {
++      layout = null;
++      chartEl.innerHTML = `<div class="flex items-center justify-center h-full text-sm text-gray-400 text-center px-4">${inflight ? 'Loading price history…' : 'Price history unavailable right now.'}</div>`;
++      return;
++    }
++
++    const pad = { l: 70, r: 10, t: 10, b: 26 };
++    const innerW = Math.max(10, width - pad.l - pad.r);
++    const innerH = Math.max(10, height - pad.t - pad.b);
++    const values = points.map((p) => p[1]);
++    let lo = Math.min(...values);
++    let hi = Math.max(...values);
++    const padV = (hi - lo) * 0.08 || hi * 0.02 || 0.0001;
++    lo = Math.max(0, lo - padV);
++    hi += padV;
++    const t0 = points[0][0];
++    const t1 = Math.max(points[points.length - 1][0], t0 + 1);
++    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * innerW;
++    const y = (v) => pad.t + innerH - ((v - lo) / (hi - lo)) * innerH;
++
++    const up = values[values.length - 1] >= values[0];
++    const lineColor = up ? 'var(--good)' : 'var(--bad)';
++    const linePts = points.map((p) => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`);
++    const line = `M${linePts.join(' L')}`;
++    const area = `${line} L${x(t1).toFixed(1)},${(pad.t + innerH).toFixed(1)} L${x(t0).toFixed(1)},${(pad.t + innerH).toFixed(1)} Z`;
++
++    let grid = '';
++    const rows = innerH > 260 ? 6 : 4;
++    for (let i = 0; i <= rows; i++) {
++      const v = lo + ((hi - lo) / rows) * i;
++      const yy = y(v).toFixed(1);
++      grid += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yy}" y2="${yy}" style="stroke:var(--chart-grid)" stroke-width="1"/>`;
++      grid += `<text x="${pad.l - 8}" y="${yy}" text-anchor="end" dominant-baseline="middle" style="fill:var(--text-dim)" font-size="11">${fmtUsd(v)}</text>`;
++    }
++    const ticks = Math.max(2, Math.min(6, Math.floor(innerW / 110)));
++    for (let i = 0; i <= ticks; i++) {
++      const t = t0 + ((t1 - t0) / ticks) * i;
++      const anchor = i === 0 ? 'start' : (i === ticks ? 'end' : 'middle');
++      const d = new Date(t);
++      const label = days === '1'
++        ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
++        : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
++      grid += `<text x="${x(t).toFixed(1)}" y="${height - 6}" text-anchor="${anchor}" style="fill:var(--text-dim)" font-size="11">${label}</text>`;
++    }
++
++    chartEl.innerHTML = `
++      <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="display:block">
++        <defs>
++          <linearGradient id="marketFill" x1="0" y1="0" x2="0" y2="1">
++            <stop offset="0%" style="stop-color:${lineColor}" stop-opacity="0.28"/>
++            <stop offset="100%" style="stop-color:${lineColor}" stop-opacity="0.02"/>
++          </linearGradient>
++        </defs>
++        ${grid}
++        <path d="${area}" fill="url(#marketFill)"/>
++        <path d="${line}" fill="none" style="stroke:${lineColor}" stroke-width="2" stroke-linejoin="round"/>
++        <line id="marketCursor" x1="0" x2="0" y1="${pad.t}" y2="${pad.t + innerH}" style="stroke:var(--text-dim)" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
++        <circle id="marketDot" r="4" style="fill:${lineColor}" visibility="hidden"/>
++      </svg>`;
++    layout = { x, y, pad, innerW, t0, t1, width };
++  }
++
++  function render() {
++    renderSummary();
++    renderChart();
++  }
++
++  function onMove(evt) {
++    if (!layout || points.length < 2 || !tipEl) return;
++    const rect = wrap.getBoundingClientRect();
++    const px = evt.clientX - rect.left;
++    if (px < layout.pad.l || px > layout.width - layout.pad.r) { onLeave(); return; }
++    const t = layout.t0 + ((px - layout.pad.l) / layout.innerW) * (layout.t1 - layout.t0);
++    // points are time-ordered: binary search for the nearest
++    let a = 0;
++    let b = points.length - 1;
++    while (b - a > 1) {
++      const m = (a + b) >> 1;
++      if (points[m][0] < t) a = m; else b = m;
++    }
++    const best = Math.abs(points[a][0] - t) <= Math.abs(points[b][0] - t) ? points[a] : points[b];
++    const cx = layout.x(best[0]);
++    const cy = layout.y(best[1]);
++    const cursor = document.getElementById('marketCursor');
++    const dot = document.getElementById('marketDot');
++    if (cursor) { cursor.setAttribute('x1', cx); cursor.setAttribute('x2', cx); cursor.setAttribute('visibility', 'visible'); }
++    if (dot) { dot.setAttribute('cx', cx); dot.setAttribute('cy', cy); dot.setAttribute('visibility', 'visible'); }
++    const d = new Date(best[0]);
++    tipEl.innerHTML = `<div class="font-semibold text-white tabular-nums">${esc(fmtUsd(best[1]))}</div>
++      <div class="text-gray-400">${esc(d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))}</div>`;
++    tipEl.classList.remove('hidden');
++    const tipW = tipEl.offsetWidth;
++    tipEl.style.left = `${Math.min(Math.max(cx - tipW / 2, 0), rect.width - tipW)}px`;
++    tipEl.style.top = `${Math.max(cy - 58, 0)}px`;
++  }
++
++  function onLeave() {
++    if (tipEl) tipEl.classList.add('hidden');
++    for (const id of ['marketCursor', 'marketDot']) {
++      const el = document.getElementById(id);
++      if (el) el.setAttribute('visibility', 'hidden');
++    }
++  }
++
++  async function load(force) {
++    const d = days;
++    const cached = readCache(d);
++    const fresh = cached && (Date.now() - cached.t) < TTL_MS[d];
++    if (cached) {
++      points = cached.prices;
++      fetchedAt = cached.t;
++      stale = false;
++      render();
++    }
++    if ((fresh && !force) || inflight) return;
++    inflight = true;
++    if (!cached) render();
++    try {
++      const ctrl = new AbortController();
++      const timer = setTimeout(() => ctrl.abort(), 12000);
++      const res = await fetch(`https://api.coingecko.com/api/v3/coins/kaspa/market_chart?vs_currency=usd&days=${d}`,
++        { cache: 'no-store', signal: ctrl.signal });
++      clearTimeout(timer);
++      if (!res.ok) throw new Error(`HTTP ${res.status}`);
++      const body = await res.json();
++      const prices = (Array.isArray(body && body.prices) ? body.prices : [])
++        .filter((p) => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]) && p[1] > 0)
++        .map((p) => [p[0], p[1]]);
++      if (prices.length < 2) throw new Error('no data');
++      writeCache(d, prices);
++      if (d === days) {
++        points = prices;
++        fetchedAt = Date.now();
++        stale = false;
++      }
++    } catch {
++      if (d === days) stale = points.length > 0;
++    } finally {
++      inflight = false;
++      if (d === days) render();
++    }
++  }
++
++  for (const btn of rangeBtns) {
++    btn.addEventListener('click', () => {
++      const next = btn.getAttribute('data-market-range');
++      if (!RANGES[next] || next === days) return;
++      days = next;
++      try { localStorage.setItem(RANGE_KEY, days); } catch { /* ignore */ }
++      points = [];
++      paintRangeButtons();
++      load(false);
++    });
++  }
++
++  wrap.addEventListener('mousemove', onMove);
++  wrap.addEventListener('mouseleave', onLeave);
++  wrap.addEventListener('touchstart', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  wrap.addEventListener('touchmove', (e) => { if (e.touches[0]) onMove(e.touches[0]); }, { passive: true });
++  wrap.addEventListener('touchend', onLeave);
++
++  // Redraw when the panel changes size (window resize, the column beside it
++  // growing, or the panel being expanded again).
++  let resizeTimer;
++  const scheduleRender = () => {
++    clearTimeout(resizeTimer);
++    resizeTimer = setTimeout(renderChart, 100);
++  };
++  if (typeof ResizeObserver === 'function') {
++    new ResizeObserver(scheduleRender).observe(wrap);
++  } else {
++    window.addEventListener('resize', scheduleRender);
++  }
++
++  // Refresh when the cached data for the current range goes stale.
++  setInterval(() => { if (!document.hidden) load(false); }, 60000);
++  paintRangeButtons();
++  load(false);
++})();
+diff --git a/bridge/static/js/merged-settings.js b/bridge/static/js/merged-settings.js
+new file mode 100644
+index 0000000..3365701
+--- /dev/null
++++ b/bridge/static/js/merged-settings.js
+@@ -0,0 +1,115 @@
++// Merged-mining settings box (Metrics panel): shows and sets the KAS payout
++// address. Every ZKAS reward goes to the finding miner's own zkas: address;
++// the KAS reward of a merged block goes to this one kaspa: address. Saving
++// writes it to the bridge config and restarts the bridge to apply it.
++(function initMergedSettings() {
++  const input = document.getElementById('mergedPayInput');
++  const saveBtn = document.getElementById('mergedPaySave');
++  const statusEl = document.getElementById('mergedStatus');
++  const activeEl = document.getElementById('mergedActive');
++  const msgEl = document.getElementById('mergedMsg');
++  if (!input || !saveBtn) return;
++
++  const DEFAULT_MSG = 'Saving restarts the bridge (miners reconnect within a few seconds).';
++  let dirty = false;
++
++  function setStatus(text, color) {
++    if (!statusEl) return;
++    statusEl.textContent = text;
++    statusEl.style.color = color || '';
++  }
++
++  function setMsg(text, color) {
++    if (!msgEl) return;
++    msgEl.textContent = text;
++    msgEl.style.color = color || '';
++  }
++
++  function paint(s) {
++    const active = s && s.activeKaspaPayAddress;
++    const configured = (s && s.kaspaPayAddress) || '';
++    if (!dirty && document.activeElement !== input) input.value = configured;
++    if (active) {
++      setStatus('ON: earning ZKAS + KAS', 'var(--good)');
++      if (activeEl) activeEl.textContent = `KAS rewards go to ${active}`;
++    } else if (configured) {
++      setStatus('KAS side not connected', 'var(--warn)');
++      if (activeEl) activeEl.textContent = `Saved address ${configured}, but the bridge could not reach the Kaspa node at start. It retries on the next restart.`;
++    } else {
++      setStatus('OFF: earning ZKAS only', 'var(--warn)');
++      if (activeEl) activeEl.textContent = 'Enter a kaspa: address to also earn KAS from the same hashes.';
++    }
++    if (s && s.envOverride && activeEl) {
++      activeEl.textContent += ' (An environment variable overrides this setting.)';
++    }
++  }
++
++  async function load() {
++    try {
++      const res = await fetch('api/merged_settings', { cache: 'no-store' });
++      if (!res.ok) throw new Error(`HTTP ${res.status}`);
++      paint(await res.json());
++      return true;
++    } catch {
++      setStatus('Unavailable', 'var(--text-dim)');
++      return false;
++    }
++  }
++
++  async function waitForRestart() {
++    // The bridge exits and the container restarts it; wait for it to answer again
++    const started = Date.now();
++    await new Promise((r) => setTimeout(r, 2500));
++    while (Date.now() - started < 120000) {
++      try {
++        const res = await fetch('api/merged_settings', { cache: 'no-store' });
++        if (res.ok) {
++          dirty = false;
++          paint(await res.json());
++          setMsg('Saved. The bridge restarted with the new KAS payout address.', 'var(--good)');
++          return;
++        }
++      } catch { /* still restarting */ }
++      await new Promise((r) => setTimeout(r, 2000));
++    }
++    setMsg('Saved, but the bridge has not answered yet. Refresh the page in a minute.', 'var(--warn)');
++  }
++
++  async function save() {
++    const value = input.value.trim();
++    if (value && !/^kaspa:[a-z0-9]{60,}$/i.test(value)) {
++      setMsg('That does not look like a full kaspa: address.', 'var(--bad)');
++      return;
++    }
++    saveBtn.disabled = true;
++    setMsg('Saving…');
++    try {
++      const res = await fetch('api/merged_settings', {
++        method: 'POST',
++        cache: 'no-store',
++        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ks-dashboard' },
++        body: JSON.stringify({ kaspaPayAddress: value }),
++      });
++      let body = null;
++      try { body = await res.json(); } catch { body = null; }
++      if (!res.ok || !body || !body.success) {
++        setMsg((body && body.message) || `Could not save (HTTP ${res.status})`, 'var(--bad)');
++        return;
++      }
++      setMsg('Saved. Restarting the bridge…');
++      setStatus('Restarting…', 'var(--text-dim)');
++      await waitForRestart();
++    } catch {
++      setMsg('Could not reach the bridge to save.', 'var(--bad)');
++    } finally {
++      saveBtn.disabled = false;
++    }
++  }
++
++  input.addEventListener('input', () => { dirty = true; setMsg(DEFAULT_MSG); });
++  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
++  saveBtn.addEventListener('click', save);
++
++  load();
++  setInterval(() => { if (!document.hidden && !dirty) load(); }, 30000);
++})();
+diff --git a/bridge/static/js/theme.js b/bridge/static/js/theme.js
+new file mode 100644
+index 0000000..105db3c
+--- /dev/null
++++ b/bridge/static/js/theme.js
+@@ -0,0 +1,16 @@
++// Color theme dropdown: Dark (default), Light, Kaspa. The choice is stored in
++// this browser; the inline script in <head> applies it before the page paints.
++(function initThemeSelect() {
++  const KEY = 'ks_bridge_theme';
++  const THEMES = ['dark', 'light', 'kaspa'];
++  const select = document.getElementById('themeSelect');
++  const current = document.documentElement.getAttribute('data-theme') || 'dark';
++  if (!select) return;
++  select.value = THEMES.includes(current) ? current : 'dark';
++  select.addEventListener('change', () => {
++    const theme = THEMES.includes(select.value) ? select.value : 'dark';
++    document.documentElement.setAttribute('data-theme', theme);
++    try { localStorage.setItem(KEY, theme); } catch { /* ignore */ }
++    window.dispatchEvent(new CustomEvent('ks-theme-change', { detail: theme }));
++  });
++})();
+diff --git a/bridge/static/js/worker-charts.js b/bridge/static/js/worker-charts.js
+new file mode 100644
+index 0000000..ef6910a
+--- /dev/null
++++ b/bridge/static/js/worker-charts.js
+@@ -0,0 +1,382 @@
++// Per-worker charts in the Workers panel. Each worker row gets a chart button
++// (first column); turning it on adds a card above the table with that worker's
++// hashrate, shares per minute (accepted / stale / invalid) and vardiff
++// difficulty. Data comes from /api/worker_history, recorded once a minute by
++// the bridge and kept for 24 hours. The selection is remembered in this browser.
++(function initWorkerCharts() {
++  const SELECTED_KEY = 'ks_bridge_worker_charts_v1';
++  const RANGE_KEY = 'ks_bridge_worker_charts_range_v1';
++  const FETCH_EVERY_MS = 60000;
++  const MAX_SELECTED = 8;
++  const CHART_H = 170;
++
++  const body = document.getElementById('workersBody');
++  const area = document.getElementById('workerChartsArea');
++  const cardsEl = document.getElementById('workerChartCards');
++  if (!body || !area || !cardsEl) return;
++
++  const esc = (v) => (typeof escapeHtmlAttr === 'function'
++    ? escapeHtmlAttr(String(v ?? ''))
++    : String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
++  const fmtHs = (hs) => (typeof formatHashrateHs === 'function' ? formatHashrateHs(hs) : `${Number(hs).toFixed(0)} H/s`);
++  const fmtDiff = (d) => (typeof formatDifficulty === 'function' ? formatDifficulty(d) : String(d));
++  const workerName = (w) => (typeof displayWorkerName === 'function' ? displayWorkerName(w) : (w || '-'));
++  const keyOf = (w) => `${w.instance || ''}|${w.worker || ''}|${w.wallet || ''}`;
++  const shortWallet = (w) => (w && w.length > 22 ? `${w.slice(0, 12)}…${w.slice(-6)}` : (w || ''));
++
++  let hours = '6';
++  try {
++    const saved = localStorage.getItem(RANGE_KEY);
++    if (['1', '6', '24'].includes(saved)) hours = saved;
++  } catch { /* ignore */ }
++
++  // key -> { instance, worker, wallet }
++  let selected = new Map();
++  try {
++    const raw = JSON.parse(localStorage.getItem(SELECTED_KEY) || '[]');
++    if (Array.isArray(raw)) {
++      for (const w of raw.slice(0, MAX_SELECTED)) {
++        if (w && typeof w === 'object') selected.set(keyOf(w), { instance: w.instance || '', worker: w.worker || '', wallet: w.wallet || '' });
++      }
++    }
++  } catch { /* ignore */ }
++
++  // key -> { points, bucketSecs, fetchedAt, error, inflight }
++  const histories = new Map();
++
++  function saveSelection() {
++    try { localStorage.setItem(SELECTED_KEY, JSON.stringify([...selected.values()])); } catch { /* ignore */ }
++  }
++
++  function workerForRow(tr) {
++    const idx = Number(tr.getAttribute('data-row-index'));
++    const list = (typeof lastFilteredWorkers !== 'undefined' && Array.isArray(lastFilteredWorkers)) ? lastFilteredWorkers : [];
++    const w = list[idx];
++    return w ? { instance: w.instance || '', worker: w.worker || '', wallet: w.wallet || '' } : null;
++  }
++
++  function liveWorker(key) {
++    const all = (window.ksLastStats && Array.isArray(window.ksLastStats.workers)) ? window.ksLastStats.workers : [];
++    return all.find((w) => keyOf(w) === key) || null;
++  }
++
++  // ---- Chart button in each table row (rows are rebuilt every refresh) ----
++  const ICON = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" class="h-4 w-4" aria-hidden="true"><path d="M3 16h14M5 13l3.5-4 3 2.5L16 6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
++
++  function decorateRows() {
++    for (const tr of body.querySelectorAll('tr[data-row-kind]')) {
++      if (tr.querySelector('td[data-chart-cell]')) continue;
++      const td = document.createElement('td');
++      td.className = 'py-1.5 pr-3';
++      td.setAttribute('data-chart-cell', '');
++      if (tr.getAttribute('data-row-kind') === 'worker') {
++        const w = workerForRow(tr);
++        if (w) {
++          const on = selected.has(keyOf(w));
++          td.innerHTML = `<button type="button" data-worker-chart-toggle aria-pressed="${on}"
++            title="${on ? 'Hide' : 'Show'} charts for ${esc(workerName(w.worker))}"
++            class="${on ? 'bg-kaspa-primary text-white' : 'bg-surface-1 text-white'} border border-card hover:border-kaspa-primary rounded-lg px-2 py-1 inline-flex items-center">${ICON}</button>`;
++        }
++      }
++      tr.insertBefore(td, tr.firstChild);
++    }
++  }
++
++  new MutationObserver(decorateRows).observe(body, { childList: true });
++  decorateRows();
++
++  // Capture phase: handle the button before the row's own click (which opens details).
++  document.addEventListener('click', (e) => {
++    const btn = e.target.closest && e.target.closest('[data-worker-chart-toggle]');
++    if (!btn) return;
++    e.stopPropagation();
++    e.preventDefault();
++    const tr = btn.closest('tr[data-row-kind="worker"]');
++    const w = tr && workerForRow(tr);
++    if (w) toggleWorker(w);
++  }, true);
++
++  function toggleWorker(w) {
++    const key = keyOf(w);
++    if (selected.has(key)) {
++      selected.delete(key);
++    } else {
++      if (selected.size >= MAX_SELECTED) {
++        const oldest = selected.keys().next().value;
++        selected.delete(oldest);
++      }
++      selected.set(key, w);
++    }
++    saveSelection();
++    // Refresh the buttons right away instead of waiting for the next table refresh
++    for (const td of body.querySelectorAll('td[data-chart-cell]')) td.remove();
++    decorateRows();
++    syncCards();
++    if (selected.has(key)) load(key, true);
++  }
++
++  // ---- Cards ----
++  function cardId(key) {
++    let h = 0;
++    for (let i = 0; i < key.length; i++) h = ((h << 5) - h + key.charCodeAt(i)) | 0;
++    return `wc${(h >>> 0).toString(36)}`;
++  }
++
++  function syncCards() {
++    area.classList.toggle('hidden', selected.size === 0);
++    const wanted = new Set([...selected.keys()].map(cardId));
++    for (const card of [...cardsEl.children]) {
++      if (!wanted.has(card.id)) card.remove();
++    }
++    for (const [key, w] of selected) {
++      const id = cardId(key);
++      if (document.getElementById(id)) continue;
++      const card = document.createElement('div');
++      card.id = id;
++      card.className = 'bg-surface-1 border border-card rounded-lg p-4';
++      card.setAttribute('data-worker-key', key);
++      card.innerHTML = `
++        <div class="flex items-start justify-between gap-3 mb-3">
++          <div class="min-w-0">
++            <div class="text-white font-semibold truncate">${esc(workerName(w.worker))}
++              <span class="text-xs text-gray-400 font-normal">${esc(w.instance ? `instance ${w.instance}` : '')}</span></div>
++            <div class="text-xs text-gray-500 truncate" title="${esc(w.wallet)}">${esc(shortWallet(w.wallet))}</div>
++          </div>
++          <button type="button" data-worker-chart-close class="bg-surface-2 border border-card hover:border-kaspa-primary rounded-lg px-2 py-1 text-xs text-white shrink-0">Hide</button>
++        </div>
++        <div class="grid grid-cols-2 lg:grid-cols-6 gap-2 mb-3 text-sm" data-wc-stats></div>
++        <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
++          <div class="min-w-0"><div class="text-xs text-gray-400 mb-1">Hashrate</div><div class="relative" data-wc-chart="hashrate" style="height:${CHART_H}px"></div></div>
++          <div class="min-w-0"><div class="text-xs text-gray-400 mb-1">Shares per minute
++            <span class="ml-2" style="color:var(--kaspa-primary)">■</span> accepted
++            <span class="ml-1" style="color:var(--warn)">■</span> stale
++            <span class="ml-1" style="color:var(--bad)">■</span> invalid</div>
++            <div class="relative" data-wc-chart="shares" style="height:${CHART_H}px"></div></div>
++          <div class="min-w-0"><div class="text-xs text-gray-400 mb-1">Difficulty (vardiff)</div><div class="relative" data-wc-chart="difficulty" style="height:${CHART_H}px"></div></div>
++        </div>`;
++      card.querySelector('[data-worker-chart-close]').addEventListener('click', () => toggleWorker(w));
++      cardsEl.appendChild(card);
++      renderCard(key);
++    }
++  }
++
++  // ---- Small SVG chart helpers (colors follow the theme variables) ----
++  // Round the axis top up to 1 / 1.5 / 2 / 3 / 4 / 6 / 8 x 10^n so the three gridlines get tidy labels
++  function niceTop(v) {
++    if (!(v > 0)) return 1;
++    const exp = Math.pow(10, Math.floor(Math.log10(v)));
++    for (const m of [1, 1.5, 2, 3, 4, 6, 8, 10]) if (m * exp >= v) return m * exp;
++    return 10 * exp;
++  }
++
++  function axisLabels(width, height, pad, t0, t1) {
++    let out = '';
++    const ticks = Math.max(2, Math.min(4, Math.floor((width - pad.l - pad.r) / 90)));
++    for (let i = 0; i <= ticks; i++) {
++      const t = t0 + ((t1 - t0) / ticks) * i;
++      const x = pad.l + ((t - t0) / Math.max(1, t1 - t0)) * (width - pad.l - pad.r);
++      const anchor = i === 0 ? 'start' : (i === ticks ? 'end' : 'middle');
++      const label = new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
++      out += `<text x="${x.toFixed(1)}" y="${height - 4}" text-anchor="${anchor}" style="fill:var(--text-dim)" font-size="10">${label}</text>`;
++    }
++    return out;
++  }
++
++  function yGrid(width, pad, y, lo, hi, fmt) {
++    let out = '';
++    for (let i = 0; i <= 3; i++) {
++      const v = lo + ((hi - lo) / 3) * i;
++      const yy = y(v).toFixed(1);
++      out += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yy}" y2="${yy}" style="stroke:var(--chart-grid)" stroke-width="1"/>`;
++      out += `<text x="${pad.l - 6}" y="${yy}" text-anchor="end" dominant-baseline="middle" style="fill:var(--text-dim)" font-size="10">${i === 0 && lo === 0 ? '0' : fmt(v)}</text>`;
++    }
++    return out;
++  }
++
++  function lineChart(el, pts, fmt, { step = false } = {}) {
++    const width = el.clientWidth;
++    if (!width) return;
++    if (pts.length < 2) {
++      el.innerHTML = '<div class="flex items-center justify-center h-full text-xs text-gray-400 text-center px-2">Collecting data. Points are recorded once a minute.</div>';
++      return;
++    }
++    const pad = { l: 80, r: 8, t: 8, b: 20 };
++    const innerW = width - pad.l - pad.r;
++    const innerH = CHART_H - pad.t - pad.b;
++    const vals = pts.map((p) => p[1]);
++    const hi = niceTop(Math.max(...vals) * 1.05);
++    const lo = 0;
++    const t0 = pts[0][0];
++    const t1 = Math.max(pts[pts.length - 1][0], t0 + 1);
++    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * innerW;
++    const y = (v) => pad.t + innerH - ((v - lo) / (hi - lo)) * innerH;
++    let d = `M${x(pts[0][0]).toFixed(1)},${y(pts[0][1]).toFixed(1)}`;
++    for (let i = 1; i < pts.length; i++) {
++      d += step
++        ? ` H${x(pts[i][0]).toFixed(1)} V${y(pts[i][1]).toFixed(1)}`
++        : ` L${x(pts[i][0]).toFixed(1)},${y(pts[i][1]).toFixed(1)}`;
++    }
++    const area = step ? '' : `<path d="${d} L${x(t1).toFixed(1)},${y(0).toFixed(1)} L${x(t0).toFixed(1)},${y(0).toFixed(1)} Z" style="fill:var(--kaspa-primary)" fill-opacity="0.12"/>`;
++    el.innerHTML = `<svg width="${width}" height="${CHART_H}" style="display:block">
++      ${yGrid(width, pad, y, lo, hi, fmt)}${axisLabels(width, CHART_H, pad, t0, t1)}
++      ${area}<path d="${d}" fill="none" style="stroke:var(--kaspa-primary)" stroke-width="1.8" stroke-linejoin="round"/></svg>`;
++  }
++
++  function sharesChart(el, pts, bucketSecs) {
++    const width = el.clientWidth;
++    if (!width) return;
++    if (pts.length < 2) {
++      el.innerHTML = '<div class="flex items-center justify-center h-full text-xs text-gray-400 text-center px-2">Collecting data. Points are recorded once a minute.</div>';
++      return;
++    }
++    const perMin = 60 / Math.max(60, bucketSecs);
++    const rows = pts.map((p) => [p[0], p[2] * perMin, p[3] * perMin, p[4] * perMin]);
++    const pad = { l: 80, r: 8, t: 8, b: 20 };
++    const innerW = width - pad.l - pad.r;
++    const innerH = CHART_H - pad.t - pad.b;
++    const hi = niceTop(Math.max(...rows.map((r) => r[1] + r[2] + r[3])) * 1.05);
++    const t0 = rows[0][0];
++    const t1 = Math.max(rows[rows.length - 1][0] + bucketSecs, t0 + 1);
++    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * innerW;
++    const y = (v) => pad.t + innerH - (v / hi) * innerH;
++    const bw = Math.max(1, (innerW / rows.length) * 0.75);
++    let bars = '';
++    for (const [t, a, s, i] of rows) {
++      const bx = x(t).toFixed(1);
++      let base = 0;
++      for (const [v, color] of [[a, 'var(--kaspa-primary)'], [s, 'var(--warn)'], [i, 'var(--bad)']]) {
++        if (v <= 0) continue;
++        const top = y(base + v);
++        bars += `<rect x="${bx}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(0.5, y(base) - top).toFixed(1)}" style="fill:${color}"/>`;
++        base += v;
++      }
++    }
++    const fmt = (v) => (v >= 100 ? v.toFixed(0) : v.toFixed(1));
++    el.innerHTML = `<svg width="${width}" height="${CHART_H}" style="display:block">
++      ${yGrid(width, pad, y, 0, hi, fmt)}${axisLabels(width, CHART_H, pad, t0, t1)}${bars}</svg>`;
++  }
++
++  function statChip(label, value) {
++    return `<div class="bg-surface-2 border border-card rounded-lg px-3 py-1.5 min-w-0">
++      <div class="text-xs text-gray-400">${esc(label)}</div>
++      <div class="text-white font-semibold tabular-nums truncate">${esc(value)}</div></div>`;
++  }
++
++  function renderCard(key) {
++    const card = cardsEl.querySelector(`[data-worker-key="${CSS.escape(key)}"]`);
++    if (!card) return;
++    const h = histories.get(key);
++    const pts = (h && Array.isArray(h.points)) ? h.points : [];
++    const live = liveWorker(key);
++
++    const hsVals = pts.map((p) => p[1]);
++    const avg = hsVals.length ? hsVals.reduce((a, b) => a + b, 0) / hsVals.length : 0;
++    const sum = (i) => pts.reduce((a, p) => a + (Number(p[i]) || 0), 0);
++    const acc = sum(2);
++    const st = sum(3);
++    const inv = sum(4);
++    const total = acc + st + inv;
++    const range = `${hours}H`;
++    const statsEl = card.querySelector('[data-wc-stats]');
++    if (statsEl) {
++      statsEl.innerHTML = [
++        statChip('Hashrate now', live ? fmtHs((live.hashrate || 0) * 1e9) : (hsVals.length ? fmtHs(hsVals[hsVals.length - 1]) : '-')),
++        statChip(`Average (${range})`, hsVals.length ? fmtHs(avg) : '-'),
++        statChip(`Accepted (${range})`, total ? String(acc) : (pts.length ? '0' : '-')),
++        statChip(`Stale (${range})`, total ? `${st} (${((st / total) * 100).toFixed(2)}%)` : '-'),
++        statChip(`Invalid (${range})`, total ? `${inv} (${((inv / total) * 100).toFixed(2)}%)` : '-'),
++        statChip('Status', live && live.status ? live.status : 'not connected'),
++      ].join('');
++    }
++    if (h && h.error && !pts.length) {
++      for (const el of card.querySelectorAll('[data-wc-chart]')) {
++        el.innerHTML = `<div class="flex items-center justify-center h-full text-xs text-gray-400">History unavailable (${esc(h.error)})</div>`;
++      }
++      return;
++    }
++    const bucketSecs = (h && h.bucketSecs) || 60;
++    lineChart(card.querySelector('[data-wc-chart="hashrate"]'), pts.map((p) => [p[0], p[1]]), fmtHs);
++    sharesChart(card.querySelector('[data-wc-chart="shares"]'), pts, bucketSecs);
++    lineChart(card.querySelector('[data-wc-chart="difficulty"]'), pts.filter((p) => p[5] > 0).map((p) => [p[0], p[5]]), fmtDiff, { step: true });
++  }
++
++  async function load(key, force) {
++    const w = selected.get(key);
++    if (!w) return;
++    const h = histories.get(key) || {};
++    const due = Date.now() - (h.fetchedAt || 0) >= FETCH_EVERY_MS;
++    if (h.inflight || (!force && !due && h.hours === hours)) return;
++    h.inflight = true;
++    histories.set(key, h);
++    try {
++      const params = new URLSearchParams({ instance: w.instance, worker: w.worker, wallet: w.wallet, hours });
++      const res = await fetch(`api/worker_history?${params}`, { cache: 'no-store' });
++      if (!res.ok) throw new Error(res.status === 404 ? 'needs the updated bridge' : `HTTP ${res.status}`);
++      const data = await res.json();
++      h.points = Array.isArray(data.points) ? data.points : [];
++      h.bucketSecs = Number(data.bucketSecs) || 60;
++      h.hours = hours;
++      h.error = '';
++    } catch (e) {
++      h.error = String(e.message || e);
++    } finally {
++      h.fetchedAt = Date.now();
++      h.inflight = false;
++      renderCard(key);
++    }
++  }
++
++  // ---- Range buttons, hide all, refresh loop ----
++  const rangeBtns = Array.from(document.querySelectorAll('[data-worker-chart-range]'));
++  function paintRange() {
++    for (const b of rangeBtns) {
++      const on = b.getAttribute('data-worker-chart-range') === hours;
++      b.classList.toggle('bg-kaspa-primary', on);
++      b.classList.toggle('bg-surface-1', !on);
++    }
++  }
++  for (const b of rangeBtns) {
++    b.addEventListener('click', () => {
++      hours = b.getAttribute('data-worker-chart-range');
++      try { localStorage.setItem(RANGE_KEY, hours); } catch { /* ignore */ }
++      paintRange();
++      for (const key of selected.keys()) load(key, true);
++    });
++  }
++  const closeAll = document.getElementById('workerChartsCloseAll');
++  if (closeAll) {
++    closeAll.addEventListener('click', () => {
++      selected.clear();
++      saveSelection();
++      for (const td of body.querySelectorAll('td[data-chart-cell]')) td.remove();
++      decorateRows();
++      syncCards();
++    });
++  }
++
++  let resizeTimer;
++  window.addEventListener('resize', () => {
++    clearTimeout(resizeTimer);
++    resizeTimer = setTimeout(() => { for (const key of selected.keys()) renderCard(key); }, 150);
++  });
++  const toggle = document.querySelector('[data-collapsible-toggle="workers"]');
++  if (toggle) toggle.addEventListener('click', () => setTimeout(() => { for (const key of selected.keys()) renderCard(key); }, 60));
++
++  // Live stat chips follow the 2 s table refresh; history is refetched once a minute.
++  setInterval(() => {
++    if (document.hidden || !selected.size) return;
++    for (const key of selected.keys()) {
++      load(key, false);
++      const card = cardsEl.querySelector(`[data-worker-key="${CSS.escape(key)}"]`);
++      const live = liveWorker(key);
++      if (card && live) {
++        const first = card.querySelector('[data-wc-stats] > div:first-child .tabular-nums');
++        if (first) first.textContent = fmtHs((live.hashrate || 0) * 1e9);
++      }
++    }
++  }, 2000);
++
++  paintRange();
++  syncCards();
++  for (const key of selected.keys()) load(key, true);
++})();
+diff --git a/bridge/static/raw.html b/bridge/static/raw.html
+index 28b2848..a78e04d 100644
+--- a/bridge/static/raw.html
++++ b/bridge/static/raw.html
+@@ -9,6 +9,14 @@
+   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+   <link rel="stylesheet" href="static/css/site.css">
++  <script>
++    (function () {
++      var t = 'dark';
++      try { t = localStorage.getItem('ks_bridge_theme') || 'dark'; } catch (e) {}
++      if (['dark', 'light', 'kaspa'].indexOf(t) < 0) t = 'dark';
++      document.documentElement.setAttribute('data-theme', t);
++    })();
++  </script>
+ </head>
+ <body>
+   <nav class="bg-surface-1 border-b border-card relative">
