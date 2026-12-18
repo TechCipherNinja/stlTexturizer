@@ -16,13 +16,17 @@ RUN git init -q . \
  && git fetch -q --depth 1 origin "${SOLO_DUAL_REF}" \
  && git checkout -q FETCH_HEAD
 
-# The bridge's ZKas crates point at zkas.info/code/rusty (a Radicle mirror);
-# fetch the same pinned commit from the project's GitHub repository instead.
-RUN git config --global url."https://github.com/firecash/zkas-rusty".insteadOf "https://zkas.info/code/rusty"
-ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
-
 COPY patches/ /patches/
 WORKDIR /src/bridge-src
+
+# The ZKas crates are pinned to one zkas-rusty commit, but Cargo.toml names it
+# under zkas.info/code/rusty (a Radicle mirror) and Cargo.lock under its old
+# GitLab home. Point both at the project's GitHub repository (same commit) so
+# the build resolves exactly the locked versions.
+RUN sed -i 's#https://zkas.info/code/rusty#https://github.com/firecash/zkas-rusty#g' Cargo.toml \
+ && sed -i 's#git+https://gitlab.com/zkas-group/zkas-rusty#git+https://github.com/firecash/zkas-rusty#g' Cargo.lock \
+ && ! grep -q 'zkas.info/code\|gitlab.com/zkas-group' Cargo.toml Cargo.lock
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 RUN for p in /patches/*.patch; do echo "Applying $p"; git apply "$p"; done
 
 RUN cargo build --release --locked -p kaspa-stratum-bridge --bin stratum-bridge \
