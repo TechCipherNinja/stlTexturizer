@@ -1,0 +1,42 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      # <app-id>_<service>_1 : the bridge's web dashboard
+      APP_HOST: maker-zkas-dual-mining_bridge_1
+      APP_PORT: 3030
+
+  node:
+    image: ghcr.io/techcipherninja/zkas-node:v1.0.14
+    user: "1000:1000"
+    restart: on-failure
+    stop_grace_period: 3m
+    volumes:
+      - ${APP_DATA_DIR}/data/node:/data
+    ports:
+      # ZKas P2P (inbound is optional; the node also dials peers on 16111)
+      - "16811:16811"
+    # gRPC 16810 stays inside Docker: only the bridge talks to it
+
+  bridge:
+    image: ghcr.io/techcipherninja/zkas-dual-bridge:v1.0.12-1
+    user: "1000:1000"
+    restart: on-failure
+    stop_grace_period: 30s
+    depends_on:
+      - node
+    ports:
+      # Stratum listeners for miners on your LAN (the Kaspa bridge uses 5555-5557)
+      - "5575:5575"   # CPU / GPU / small miners
+      - "5576:5576"   # small ASICs
+      - "5577:5577"   # large ASICs
+    volumes:
+      - ${APP_DATA_DIR}/data/bridge:/data
+    environment:
+      ZKAS_HOST: maker-zkas-dual-mining_node_1
+      ZKAS_GRPC_PORT: "16810"
+      # Rusty Kaspad (Maker) first, then the official app's name
+      KASPA_HOSTS: "maker-rusty-kaspad_kaspad_1 rusty-kaspad_kaspad_1"
+      KASPA_GRPC_PORT: "16110"
+      RUST_LOG: "warn,kaspa_stratum_bridge=info"
