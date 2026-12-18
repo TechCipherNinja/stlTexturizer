@@ -59,6 +59,12 @@ The image applies `patches/` on top of upstream rusty-kaspa:
   1D / 7D / 30D, with the change, low and high. The browser fetches it from
   CoinGecko's free keyless API and caches each range (5 min / 30 min / 1 h) to
   stay inside the free rate limit.
+- **Worker charts:** the chart button in a worker's row opens a card above the
+  table with that worker's hashrate, shares per minute (accepted / stale / invalid)
+  and vardiff difficulty over 1H / 6H / 24H. The bridge records every worker once a
+  minute and keeps 24 hours in `worker_history.json` in the data folder.
+  API: `/api/worker_history?instance=..&worker=..&wallet=..&hours=6`
+- **Layout:** Workers sits right under Hashrate; the Download CSV buttons are hidden.
 - **Themes:** a Theme menu in the top bar switches between Dark, Light and Kaspa.
   The choice is saved in the browser. Each theme sets `color-scheme`, so dropdowns,
   scrollbars and inputs match on Windows and macOS.
