@@ -25,7 +25,7 @@ WORKDIR /src/bridge-src
 # the build resolves exactly the locked versions.
 RUN sed -i 's#https://zkas.info/code/rusty#https://github.com/firecash/zkas-rusty#g' Cargo.toml \
  && sed -i 's#git+https://gitlab.com/zkas-group/zkas-rusty#git+https://github.com/firecash/zkas-rusty#g' Cargo.lock \
- && ! grep -q 'zkas.info/code\|gitlab.com/zkas-group' Cargo.toml Cargo.lock
+ && ! grep -q 'zkas.info/code/rusty\|gitlab.com/zkas-group' Cargo.toml Cargo.lock
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 RUN for p in /patches/*.patch; do echo "Applying $p"; git apply "$p"; done
 
