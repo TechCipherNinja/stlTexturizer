@@ -20,7 +20,7 @@ services:
     # gRPC 16810 stays inside Docker: only the bridge talks to it
 
   bridge:
-    image: ghcr.io/techcipherninja/zkas-dual-bridge:v1.0.12-1
+    image: ghcr.io/techcipherninja/zkas-dual-bridge:v1.0.12-2
     user: "1000:1000"
     restart: on-failure
     stop_grace_period: 30s

@@ -27,7 +27,14 @@ RUN sed -i 's#https://zkas.info/code/rusty#https://github.com/firecash/zkas-rust
  && sed -i 's#git+https://gitlab.com/zkas-group/zkas-rusty#git+https://github.com/firecash/zkas-rusty#g' Cargo.lock \
  && ! grep -q 'zkas.info/code/rusty\|gitlab.com/zkas-group' Cargo.toml Cargo.lock
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
-RUN for p in /patches/*.patch; do echo "Applying $p"; git apply "$p"; done
+# Apply from the repository root: patch paths are relative to bridge-src, and
+# git apply run inside a subfolder silently skips paths it sees as outside it.
+RUN cd /src \
+ && for p in /patches/*.patch; do echo "Applying $p"; git apply --verbose --directory=bridge-src "$p"; done \
+ && grep -q 'id="mergedPayInput"' bridge-src/bridge/static/index.html \
+ && grep -q 'fn save_merged_settings' bridge-src/bridge/src/prom.rs \
+ && test -f bridge-src/bridge/static/js/merged-settings.js \
+ && echo "Patches applied"
 
 RUN cargo build --release --locked -p kaspa-stratum-bridge --bin stratum-bridge \
  && strip target/release/stratum-bridge

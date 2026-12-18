@@ -2,7 +2,7 @@ manifestVersion: 1
 id: maker-zkas-dual-mining
 category: crypto
 name: ZKas Dual Mining
-version: "1.0.12-1"
+version: "1.0.12-2"
 tagline: Merge-mine ZKas and Kaspa with the same hashes
 icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-zkas-dual-mining/icon.svg
 description: >-
@@ -34,10 +34,9 @@ description: >-
   show the balance of kaspa: addresses. Ports 5575-5577 are separate from the Kaspa
   Stratum Bridge, so both apps can run side by side.
 releaseNotes: >-
-  First release: ZKas node zkas-v1.0.14 and the solo-dual-mode bridge (v1.0.12 with the
-  post-fork ZKM1 fix), with the same dashboard extras as the Kaspa Stratum Bridge (hashrate
-  chart, best difficulty, worker charts, wallet balance and USD value, KAS market chart and
-  themes) plus a setting for the KAS payout address.
+  Fixes the dashboard: the first image was built without its additions. This version has
+  the Merged mining box (set your KAS payout address), Dark/Light/Kaspa themes, the KAS
+  market chart, hashrate and best difficulty charts, worker charts and wallet balances.
 developer: ZKas developers
 website: https://zkas.info
 dependencies:
