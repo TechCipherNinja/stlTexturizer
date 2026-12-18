@@ -79,7 +79,7 @@ index 0f2eaec..b634e19 100644
      if !config.global.web_dashboard_port.is_empty() {
          let web_dashboard_port = config.global.web_dashboard_port.clone();
 diff --git a/bridge/src/prom.rs b/bridge/src/prom.rs
-index 2910c12..052b376 100644
+index 2910c12..3afd920 100644
 --- a/bridge/src/prom.rs
 +++ b/bridge/src/prom.rs
 @@ -544,6 +544,38 @@ async fn handle_http_request(
@@ -174,11 +174,11 @@ index 2910c12..052b376 100644
 +    wallets: Vec<(String, f64)>,
 +}
 +
-+static HASHRATE_HISTORY: OnceLock<parking_lot::Mutex<VecDeque<HashrateSample>>> = OnceLock::new();
++static HASHRATE_HISTORY: OnceLock<parking_lot::Mutex<std::collections::VecDeque<HashrateSample>>> = OnceLock::new();
 +static HASHRATE_SAMPLER_STARTED: OnceLock<()> = OnceLock::new();
 +
-+fn hashrate_history() -> &'static parking_lot::Mutex<VecDeque<HashrateSample>> {
-+    HASHRATE_HISTORY.get_or_init(|| parking_lot::Mutex::new(VecDeque::new()))
++fn hashrate_history() -> &'static parking_lot::Mutex<std::collections::VecDeque<HashrateSample>> {
++    HASHRATE_HISTORY.get_or_init(|| parking_lot::Mutex::new(std::collections::VecDeque::new()))
 +}
 +
 +fn unix_now_secs() -> u64 {
@@ -619,7 +619,7 @@ index 2910c12..052b376 100644
 +}
 +
 +/// Key: "instance|worker|wallet"
-+type WorkerHistoryMap = std::collections::HashMap<String, VecDeque<WorkerSample>>;
++type WorkerHistoryMap = std::collections::HashMap<String, std::collections::VecDeque<WorkerSample>>;
 +
 +static WORKER_HISTORY: OnceLock<parking_lot::Mutex<WorkerHistoryMap>> = OnceLock::new();
 +
