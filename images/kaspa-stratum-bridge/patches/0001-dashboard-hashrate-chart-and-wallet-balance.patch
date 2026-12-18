@@ -11,16 +11,21 @@ index 167738c..7aaa692 100644
      if !config.global.web_dashboard_port.is_empty() {
          let web_dashboard_port = config.global.web_dashboard_port.clone();
 diff --git a/bridge/src/prom.rs b/bridge/src/prom.rs
-index 5e330d6..da13642 100644
+index 5e330d6..ff41edf 100644
 --- a/bridge/src/prom.rs
 +++ b/bridge/src/prom.rs
-@@ -428,6 +428,22 @@ async fn handle_http_request(
+@@ -428,6 +428,27 @@ async fn handle_http_request(
          return Ok(());
      }
  
 +    if request.starts_with("GET /api/balance") {
 +        let (status, json) = balance_json(path).await;
 +        send_json(stream, status, json).await?;
++        return Ok(());
++    }
++
++    if request.starts_with("GET /api/worker_history") {
++        send_json(stream, "200 OK", worker_history_json(path)).await?;
 +        return Ok(());
 +    }
 +
@@ -37,7 +42,7 @@ index 5e330d6..da13642 100644
      if request.starts_with("GET /api/status") {
          let kaspad_version = crate::kaspaapi::NODE_STATUS.lock().server_version.clone().unwrap_or_else(|| "-".to_string());
          let status_cfg = get_web_status_config();
-@@ -565,6 +581,7 @@ pub async fn start_web_server_all(port: &str) -> Result<(), Box<dyn std::error::
+@@ -565,6 +586,7 @@ pub async fn start_web_server_all(port: &str) -> Result<(), Box<dyn std::error::
      use tokio::net::TcpListener;
  
      init_metrics();
@@ -45,7 +50,7 @@ index 5e330d6..da13642 100644
  
      let addr_str = bind_addr_from_port(port);
      let addr: SocketAddr = addr_str.parse()?;
-@@ -757,6 +774,7 @@ pub fn record_block_found(worker: &WorkerContext, nonce: u64, bluescore: u64, ha
+@@ -757,6 +779,7 @@ pub fn record_block_found(worker: &WorkerContext, nonce: u64, bluescore: u64, ha
          gauge.with_label_values(&label_refs).set(1.0);
          remember_block_gauge_labels(gauge, labels);
      }
@@ -53,7 +58,7 @@ index 5e330d6..da13642 100644
  }
  
  /// Record a disconnect
-@@ -1748,3 +1766,445 @@ min_share_diff: 8192
+@@ -1748,3 +1771,620 @@ min_share_diff: 8192
          assert!(saved.contains("instances:"));
      }
  }
@@ -153,6 +158,7 @@ index 5e330d6..da13642 100644
 +    tokio::spawn(async move {
 +        load_hashrate_history().await;
 +        load_best_diff_state().await;
++        load_worker_history().await;
 +        let mut ticker = tokio::time::interval(Duration::from_secs(HASHRATE_SAMPLE_SECS));
 +        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 +        let mut since_save: u32 = 0;
@@ -173,6 +179,7 @@ index 5e330d6..da13642 100644
 +                    wallets.push((w.wallet.clone(), hs));
 +                }
 +            }
++            record_worker_samples(&stats.workers, unix_now_secs());
 +            {
 +                let mut hist = hashrate_history().lock();
 +                hist.push_back(HashrateSample { t: unix_now_secs(), total, wallets });
@@ -185,6 +192,7 @@ index 5e330d6..da13642 100644
 +            if since_save >= HASHRATE_SAVE_EVERY {
 +                since_save = 0;
 +                save_hashrate_history().await;
++                save_worker_history().await;
 +            }
 +        }
 +    });
@@ -499,6 +507,178 @@ index 5e330d6..da13642 100644
 +    })
 +    .to_string()
 +}
++
++// ---------------------------------------------------------------------------
++// Per-worker history for the Workers panel charts (`/api/worker_history`).
++// Sampled with the hashrate history (once a minute), kept for 24 hours and
++// saved next to the config as worker_history.json.
++// ---------------------------------------------------------------------------
++
++/// Samples kept per worker: 24 hours at one per minute.
++const WORKER_HISTORY_MAX: usize = 24 * 60;
++/// Workers not seen for this long are dropped from the history.
++const WORKER_HISTORY_KEEP_SECS: u64 = 24 * 3600;
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct WorkerSample {
++    t: u64,
++    /// Hashrate in H/s
++    hs: f64,
++    /// Share counters as reported at this time (they reset when the miner reconnects)
++    shares: u64,
++    stale: u64,
++    invalid: u64,
++    /// Stratum difficulty assigned by vardiff
++    #[serde(default)]
++    diff: f64,
++}
++
++/// Key: "instance|worker|wallet"
++type WorkerHistoryMap = std::collections::HashMap<String, VecDeque<WorkerSample>>;
++
++static WORKER_HISTORY: OnceLock<parking_lot::Mutex<WorkerHistoryMap>> = OnceLock::new();
++
++fn worker_history() -> &'static parking_lot::Mutex<WorkerHistoryMap> {
++    WORKER_HISTORY.get_or_init(|| parking_lot::Mutex::new(WorkerHistoryMap::new()))
++}
++
++fn worker_history_key(instance: &str, worker: &str, wallet: &str) -> String {
++    format!("{}|{}|{}", instance, worker, wallet)
++}
++
++fn worker_history_path() -> PathBuf {
++    hashrate_history_path().with_file_name("worker_history.json")
++}
++
++fn record_worker_samples(workers: &[WorkerInfo], t: u64) {
++    let mut map = worker_history().lock();
++    for w in workers {
++        let hs = w.hashrate * 1e9;
++        let sample = WorkerSample {
++            t,
++            hs: if hs.is_finite() && hs > 0.0 { hs } else { 0.0 },
++            shares: w.shares,
++            stale: w.stale,
++            invalid: w.invalid,
++            diff: w.current_difficulty.filter(|d| d.is_finite()).unwrap_or(0.0),
++        };
++        let series = map.entry(worker_history_key(&w.instance, &w.worker, &w.wallet)).or_default();
++        series.push_back(sample);
++        while series.len() > WORKER_HISTORY_MAX {
++            series.pop_front();
++        }
++    }
++    let cutoff = t.saturating_sub(WORKER_HISTORY_KEEP_SECS);
++    map.retain(|_, series| series.back().is_some_and(|s| s.t >= cutoff));
++}
++
++async fn load_worker_history() {
++    let path = worker_history_path();
++    let Ok(bytes) = tokio::fs::read(&path).await else {
++        return;
++    };
++    match serde_json::from_slice::<WorkerHistoryMap>(&bytes) {
++        Ok(loaded) => {
++            let mut map = worker_history().lock();
++            for (key, mut series) in loaded {
++                while series.len() > WORKER_HISTORY_MAX {
++                    series.pop_front();
++                }
++                map.entry(key).or_insert(series);
++            }
++            tracing::info!("Loaded history for {} workers from {}", map.len(), path.display());
++        }
++        Err(e) => tracing::warn!("Ignoring unreadable worker history {}: {}", path.display(), e),
++    }
++}
++
++async fn save_worker_history() {
++    let snapshot: WorkerHistoryMap = worker_history().lock().clone();
++    let Ok(json) = serde_json::to_vec(&snapshot) else {
++        return;
++    };
++    let path = worker_history_path();
++    let tmp = path.with_extension("json.tmp");
++    if let Err(e) = tokio::fs::write(&tmp, &json).await {
++        tracing::warn!("Could not save worker history to {}: {}", tmp.display(), e);
++        return;
++    }
++    if let Err(e) = tokio::fs::rename(&tmp, &path).await {
++        tracing::warn!("Could not save worker history to {}: {}", path.display(), e);
++    }
++}
++
++/// `/api/worker_history?instance=..&worker=..&wallet=..&hours=24`
++/// Returns `{"bucketSecs":..,"points":[[t, hashrate_hs, accepted, stale, invalid, difficulty], ...]}`
++/// where accepted/stale/invalid are share counts within each bucket.
++fn worker_history_json(path: &str) -> String {
++    let instance = query_param(path, "instance").unwrap_or_default();
++    let worker = query_param(path, "worker").unwrap_or_default();
++    let wallet = query_param(path, "wallet").unwrap_or_default();
++    let hours = query_param(path, "hours").and_then(|h| h.trim().parse::<u64>().ok()).unwrap_or(24).clamp(1, 24);
++    let range_secs = hours.saturating_mul(3600);
++    let since = unix_now_secs().saturating_sub(range_secs);
++
++    let series: Vec<WorkerSample> = worker_history()
++        .lock()
++        .get(&worker_history_key(&instance, &worker, &wallet))
++        .map(|s| s.iter().cloned().collect())
++        .unwrap_or_default();
++
++    // Shares found between samples: the counter rises, or restarts after a reconnect
++    let delta = |prev: u64, cur: u64| if cur >= prev { cur - prev } else { cur };
++
++    let bucket_secs = (range_secs / HASHRATE_CHART_MAX_POINTS).max(HASHRATE_SAMPLE_SECS);
++    let mut points: Vec<(u64, f64, u64, u64, u64, f64)> = Vec::new();
++    let mut prev: Option<&WorkerSample> = None;
++    let mut current: Option<u64> = None;
++    let (mut hs_sum, mut n, mut acc, mut st, mut inv, mut diff) = (0.0_f64, 0_u32, 0_u64, 0_u64, 0_u64, 0.0_f64);
++    for s in &series {
++        let (d_acc, d_st, d_inv) = match prev {
++            Some(p) => (delta(p.shares, s.shares), delta(p.stale, s.stale), delta(p.invalid, s.invalid)),
++            None => (0, 0, 0),
++        };
++        prev = Some(s);
++        if s.t < since {
++            continue;
++        }
++        let bucket = s.t / bucket_secs;
++        if current != Some(bucket) {
++            if let Some(cb) = current
++                && n > 0
++            {
++                points.push((cb.saturating_mul(bucket_secs), hs_sum / f64::from(n), acc, st, inv, diff));
++            }
++            current = Some(bucket);
++            hs_sum = 0.0;
++            n = 0;
++            acc = 0;
++            st = 0;
++            inv = 0;
++        }
++        hs_sum += s.hs;
++        n = n.saturating_add(1);
++        acc = acc.saturating_add(d_acc);
++        st = st.saturating_add(d_st);
++        inv = inv.saturating_add(d_inv);
++        diff = s.diff;
++    }
++    if let Some(cb) = current
++        && n > 0
++    {
++        points.push((cb.saturating_mul(bucket_secs), hs_sum / f64::from(n), acc, st, inv, diff));
++    }
++
++    serde_json::json!({
++        "instance": instance,
++        "worker": worker,
++        "wallet": wallet,
++        "hours": hours,
++        "bucketSecs": bucket_secs,
++        "points": points,
++    })
++    .to_string()
++}
 diff --git a/bridge/src/share_handler.rs b/bridge/src/share_handler.rs
 index c972876..2a19197 100644
 --- a/bridge/src/share_handler.rs
@@ -701,7 +881,7 @@ index eb13399..cd8c7e8 100644
 +.bd-track { background: var(--chart-grid); border-radius: 9999px; height: 6px; overflow: hidden; }
 +.bd-fill { background: linear-gradient(90deg, var(--kaspa-accent), var(--kaspa-primary)); height: 100%; border-radius: 9999px; }
 diff --git a/bridge/static/index.html b/bridge/static/index.html
-index 716593d..ccda744 100644
+index 716593d..8b99582 100644
 --- a/bridge/static/index.html
 +++ b/bridge/static/index.html
 @@ -3,6 +3,15 @@
@@ -808,7 +988,7 @@ index 716593d..ccda744 100644
          <div class="flex items-center justify-between gap-4 mb-4">
            <h3 class="text-lg font-semibold kaspa-primary">Blocks Mined</h3>
            <div class="flex items-center gap-3">
-@@ -161,8 +212,91 @@
+@@ -161,58 +212,87 @@
            </div>
          </div>
        </div>
@@ -858,8 +1038,21 @@ index 716593d..ccda744 100644
 +      </div>
      </div>
  
+-    <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8 xl:col-span-12">
 +    <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8">
-+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
+         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
+-          <h3 class="text-lg font-semibold kaspa-primary">Recent Blocks</h3>
+-          <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 sm:gap-3">
+-            <div class="flex items-center gap-2">
+-              <label for="blocksDayFilter" class="text-xs text-gray-400 whitespace-nowrap">Filter by days:</label>
+-              <select id="blocksDayFilter" class="flex-1 sm:flex-none bg-surface-1 border border-card px-2 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm text-white hover:border-kaspa-primary focus:outline-none focus:border-kaspa-primary min-w-0">
+-                <option value="0">All</option>
+-                <option value="1">Last 1 day</option>
+-                <option value="3">Last 3 days</option>
+-                <option value="7">Last 7 days</option>
+-                <option value="14">Last 14 days</option>
+-                <option value="30">Last 30 days</option>
+-              </select>
 +          <div>
 +            <h3 class="text-lg font-semibold kaspa-primary">Hashrate</h3>
 +            <div id="hashrateScope" class="text-xs text-gray-400">All workers</div>
@@ -880,7 +1073,13 @@ index 716593d..ccda744 100644
 +            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2">
 +              <div class="text-xs text-gray-400">Current</div>
 +              <div id="hashrateNow" class="text-white font-semibold tabular-nums truncate">-</div>
-+            </div>
+             </div>
+-            <div class="flex items-center gap-2">
+-              <button type="button" class="bg-surface-1 border border-card px-2 sm:px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary flex items-center gap-1.5 sm:gap-2" data-collapsible-toggle="recentBlocks" aria-expanded="true">
+-                <svg class="h-3.5 w-3.5 sm:h-4 sm:w-4 transition-transform" data-collapsible-icon="recentBlocks" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 10.94l3.71-3.71a.75.75 0 1 1 1.06 1.06l-4.24 4.24a.75.75 0 0 1-1.06 0L5.21 8.29a.75.75 0 0 1 .02-1.08z" clip-rule="evenodd"/></svg>
+-                <span data-collapsible-label="recentBlocks" class="hidden sm:inline">Collapse</span>
+-              </button>
+-              <button id="downloadBlocksCsv" type="button" class="flex-1 sm:flex-none bg-surface-1 border border-card px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-medium text-white hover:border-kaspa-primary whitespace-nowrap">Download CSV</button>
 +            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2">
 +              <div class="text-xs text-gray-400">Average</div>
 +              <div id="hashrateAvg" class="text-white font-semibold tabular-nums truncate">-</div>
@@ -888,25 +1087,148 @@ index 716593d..ccda744 100644
 +            <div class="bg-surface-1 border border-card rounded-lg px-3 py-2">
 +              <div class="text-xs text-gray-400">Peak</div>
 +              <div id="hashratePeak" class="text-white font-semibold tabular-nums truncate">-</div>
-+            </div>
-+          </div>
+             </div>
+           </div>
+-        </div>
+-        <div data-collapsible-body="recentBlocks">
+-          <div class="sm:hidden text-xs text-gray-400 mb-2">Tip: swipe sideways to see all columns, or tap a row to view full details.</div>
+-          <div class="table-wrap">
+-            <table class="min-w-[980px] w-max text-sm">
+-              <colgroup>
+-                <col style="width: 12rem;" />
+-                <col style="width: 6.5rem;" />
+-                <col style="width: 7.5rem;" />
+-                <col style="width: 7rem;" />
+-                <col />
+-                <col style="width: 11rem;" />
+-                <col style="width: 12rem;" />
+-              </colgroup>
+-              <thead class="text-gray-400">
+-                <tr class="border-b border-card">
+-                  <th class="text-left py-2 pr-3">Timestamp</th>
+-                  <th class="text-left py-2 pr-3">Instance</th>
+-                  <th class="text-left py-2 pr-3">Bluescore</th>
+-                  <th class="text-left py-2 pr-3">Worker</th>
+-                  <th class="text-left py-2 pr-3">Wallet</th>
+-                  <th class="text-left py-2 pr-3">Nonce</th>
+-                  <th class="text-left py-2 pr-3">Hash</th>
+-                </tr>
+-              </thead>
+-              <tbody id="blocksBody" class="text-gray-200"></tbody>
+-            </table>
 +          <div class="relative">
 +            <div id="hashrateChart" class="w-full" style="min-height:240px"></div>
 +            <div id="hashrateTooltip" class="hidden absolute pointer-events-none bg-surface-1 border border-card rounded-lg px-3 py-1.5 text-xs whitespace-nowrap"></div>
+           </div>
+         </div>
+       </div>
+@@ -225,14 +305,27 @@
+               <svg class="h-4 w-4 transition-transform" data-collapsible-icon="workers" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 10.94l3.71-3.71a.75.75 0 1 1 1.06 1.06l-4.24 4.24a.75.75 0 0 1-1.06 0L5.21 8.29a.75.75 0 0 1 .02-1.08z" clip-rule="evenodd"/></svg>
+               <span data-collapsible-label="workers">Collapse</span>
+             </button>
+-            <button id="downloadWorkersCsv" type="button" class="bg-surface-1 border border-card px-4 py-2 rounded-lg text-sm font-medium text-white hover:border-kaspa-primary">Download CSV</button>
++            <button id="downloadWorkersCsv" type="button" class="hidden bg-surface-1 border border-card px-4 py-2 rounded-lg text-sm font-medium text-white hover:border-kaspa-primary">Download CSV</button>
+           </div>
+         </div>
+         <div data-collapsible-body="workers">
++          <div id="workerChartsArea" class="hidden mb-5">
++            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
++              <div class="text-sm text-gray-400">Worker charts <span class="text-xs text-gray-500">(turn on with the chart button in a worker's row)</span></div>
++              <div class="flex items-center gap-2 flex-wrap">
++                <button type="button" data-worker-chart-range="1" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">1H</button>
++                <button type="button" data-worker-chart-range="6" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">6H</button>
++                <button type="button" data-worker-chart-range="24" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">24H</button>
++                <button type="button" id="workerChartsCloseAll" class="bg-surface-1 border border-card px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary">Hide all</button>
++              </div>
++            </div>
++            <div id="workerChartCards" class="space-y-4"></div>
++          </div>
+           <div class="sm:hidden text-xs text-gray-400 mb-2">Tip: swipe sideways to see all columns, or tap a row to view full details.</div>
+           <div class="table-wrap" data-workers-table>
+             <table class="min-w-[1400px] w-max text-sm">
+               <colgroup>
++                <col style="width: 4.5rem;" />
+                 <col style="width: 6.5rem;" />
+                 <col style="width: 9rem;" />
+                 <col />
+@@ -248,6 +341,7 @@
+               </colgroup>
+               <thead class="text-gray-400">
+                 <tr class="border-b border-card">
++                  <th class="text-left py-2 pr-3" title="Show charts for a worker">Charts</th>
+                   <th class="text-left py-2 pr-3">Instance</th>
+                   <th class="text-left py-2 pr-3">Worker</th>
+                   <th class="text-left py-2 pr-3">Wallet</th>
+@@ -267,6 +361,61 @@
+           </div>
+         </div>
+       </div>
++
++    <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8 xl:col-span-12">
++        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
++          <h3 class="text-lg font-semibold kaspa-primary">Recent Blocks</h3>
++          <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 sm:gap-3">
++            <div class="flex items-center gap-2">
++              <label for="blocksDayFilter" class="text-xs text-gray-400 whitespace-nowrap">Filter by days:</label>
++              <select id="blocksDayFilter" class="flex-1 sm:flex-none bg-surface-1 border border-card px-2 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm text-white hover:border-kaspa-primary focus:outline-none focus:border-kaspa-primary min-w-0">
++                <option value="0">All</option>
++                <option value="1">Last 1 day</option>
++                <option value="3">Last 3 days</option>
++                <option value="7">Last 7 days</option>
++                <option value="14">Last 14 days</option>
++                <option value="30">Last 30 days</option>
++              </select>
++            </div>
++            <div class="flex items-center gap-2">
++              <button type="button" class="bg-surface-1 border border-card px-2 sm:px-3 py-1.5 rounded-lg text-xs font-medium text-white hover:border-kaspa-primary flex items-center gap-1.5 sm:gap-2" data-collapsible-toggle="recentBlocks" aria-expanded="true">
++                <svg class="h-3.5 w-3.5 sm:h-4 sm:w-4 transition-transform" data-collapsible-icon="recentBlocks" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 10.94l3.71-3.71a.75.75 0 1 1 1.06 1.06l-4.24 4.24a.75.75 0 0 1-1.06 0L5.21 8.29a.75.75 0 0 1 .02-1.08z" clip-rule="evenodd"/></svg>
++                <span data-collapsible-label="recentBlocks" class="hidden sm:inline">Collapse</span>
++              </button>
++              <button id="downloadBlocksCsv" type="button" class="hidden flex-1 sm:flex-none bg-surface-1 border border-card px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-medium text-white hover:border-kaspa-primary whitespace-nowrap">Download CSV</button>
++            </div>
++          </div>
++        </div>
++        <div data-collapsible-body="recentBlocks">
++          <div class="sm:hidden text-xs text-gray-400 mb-2">Tip: swipe sideways to see all columns, or tap a row to view full details.</div>
++          <div class="table-wrap">
++            <table class="min-w-[980px] w-max text-sm">
++              <colgroup>
++                <col style="width: 12rem;" />
++                <col style="width: 6.5rem;" />
++                <col style="width: 7.5rem;" />
++                <col style="width: 7rem;" />
++                <col />
++                <col style="width: 11rem;" />
++                <col style="width: 12rem;" />
++              </colgroup>
++              <thead class="text-gray-400">
++                <tr class="border-b border-card">
++                  <th class="text-left py-2 pr-3">Timestamp</th>
++                  <th class="text-left py-2 pr-3">Instance</th>
++                  <th class="text-left py-2 pr-3">Bluescore</th>
++                  <th class="text-left py-2 pr-3">Worker</th>
++                  <th class="text-left py-2 pr-3">Wallet</th>
++                  <th class="text-left py-2 pr-3">Nonce</th>
++                  <th class="text-left py-2 pr-3">Hash</th>
++                </tr>
++              </thead>
++              <tbody id="blocksBody" class="text-gray-200"></tbody>
++            </table>
 +          </div>
 +        </div>
 +      </div>
 +
-     <div class="bg-surface-2 rounded-lg p-4 sm:p-6 border border-card mb-8 xl:col-span-12">
-         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
-           <h3 class="text-lg font-semibold kaspa-primary">Recent Blocks</h3>
-@@ -287,6 +421,10 @@
+     </div>
+   </div>
+ 
+@@ -287,6 +436,11 @@
    </div>
  
    <script src="static/js/dashboard.js"></script>
 +  <script src="static/js/hashrate-chart.js"></script>
 +  <script src="static/js/best-difficulty.js"></script>
 +  <script src="static/js/market-chart.js"></script>
++  <script src="static/js/worker-charts.js"></script>
 +  <script src="static/js/theme.js"></script>
  
    <div id="toast" class="hidden fixed right-4 top-4 z-50 bg-surface-1 border border-card px-4 py-2 rounded-lg text-sm text-white"></div>
@@ -1895,6 +2217,394 @@ index 0000000..105db3c
 +    try { localStorage.setItem(KEY, theme); } catch { /* ignore */ }
 +    window.dispatchEvent(new CustomEvent('ks-theme-change', { detail: theme }));
 +  });
++})();
+diff --git a/bridge/static/js/worker-charts.js b/bridge/static/js/worker-charts.js
+new file mode 100644
+index 0000000..ef6910a
+--- /dev/null
++++ b/bridge/static/js/worker-charts.js
+@@ -0,0 +1,382 @@
++// Per-worker charts in the Workers panel. Each worker row gets a chart button
++// (first column); turning it on adds a card above the table with that worker's
++// hashrate, shares per minute (accepted / stale / invalid) and vardiff
++// difficulty. Data comes from /api/worker_history, recorded once a minute by
++// the bridge and kept for 24 hours. The selection is remembered in this browser.
++(function initWorkerCharts() {
++  const SELECTED_KEY = 'ks_bridge_worker_charts_v1';
++  const RANGE_KEY = 'ks_bridge_worker_charts_range_v1';
++  const FETCH_EVERY_MS = 60000;
++  const MAX_SELECTED = 8;
++  const CHART_H = 170;
++
++  const body = document.getElementById('workersBody');
++  const area = document.getElementById('workerChartsArea');
++  const cardsEl = document.getElementById('workerChartCards');
++  if (!body || !area || !cardsEl) return;
++
++  const esc = (v) => (typeof escapeHtmlAttr === 'function'
++    ? escapeHtmlAttr(String(v ?? ''))
++    : String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
++  const fmtHs = (hs) => (typeof formatHashrateHs === 'function' ? formatHashrateHs(hs) : `${Number(hs).toFixed(0)} H/s`);
++  const fmtDiff = (d) => (typeof formatDifficulty === 'function' ? formatDifficulty(d) : String(d));
++  const workerName = (w) => (typeof displayWorkerName === 'function' ? displayWorkerName(w) : (w || '-'));
++  const keyOf = (w) => `${w.instance || ''}|${w.worker || ''}|${w.wallet || ''}`;
++  const shortWallet = (w) => (w && w.length > 22 ? `${w.slice(0, 12)}…${w.slice(-6)}` : (w || ''));
++
++  let hours = '6';
++  try {
++    const saved = localStorage.getItem(RANGE_KEY);
++    if (['1', '6', '24'].includes(saved)) hours = saved;
++  } catch { /* ignore */ }
++
++  // key -> { instance, worker, wallet }
++  let selected = new Map();
++  try {
++    const raw = JSON.parse(localStorage.getItem(SELECTED_KEY) || '[]');
++    if (Array.isArray(raw)) {
++      for (const w of raw.slice(0, MAX_SELECTED)) {
++        if (w && typeof w === 'object') selected.set(keyOf(w), { instance: w.instance || '', worker: w.worker || '', wallet: w.wallet || '' });
++      }
++    }
++  } catch { /* ignore */ }
++
++  // key -> { points, bucketSecs, fetchedAt, error, inflight }
++  const histories = new Map();
++
++  function saveSelection() {
++    try { localStorage.setItem(SELECTED_KEY, JSON.stringify([...selected.values()])); } catch { /* ignore */ }
++  }
++
++  function workerForRow(tr) {
++    const idx = Number(tr.getAttribute('data-row-index'));
++    const list = (typeof lastFilteredWorkers !== 'undefined' && Array.isArray(lastFilteredWorkers)) ? lastFilteredWorkers : [];
++    const w = list[idx];
++    return w ? { instance: w.instance || '', worker: w.worker || '', wallet: w.wallet || '' } : null;
++  }
++
++  function liveWorker(key) {
++    const all = (window.ksLastStats && Array.isArray(window.ksLastStats.workers)) ? window.ksLastStats.workers : [];
++    return all.find((w) => keyOf(w) === key) || null;
++  }
++
++  // ---- Chart button in each table row (rows are rebuilt every refresh) ----
++  const ICON = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" class="h-4 w-4" aria-hidden="true"><path d="M3 16h14M5 13l3.5-4 3 2.5L16 6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
++
++  function decorateRows() {
++    for (const tr of body.querySelectorAll('tr[data-row-kind]')) {
++      if (tr.querySelector('td[data-chart-cell]')) continue;
++      const td = document.createElement('td');
++      td.className = 'py-1.5 pr-3';
++      td.setAttribute('data-chart-cell', '');
++      if (tr.getAttribute('data-row-kind') === 'worker') {
++        const w = workerForRow(tr);
++        if (w) {
++          const on = selected.has(keyOf(w));
++          td.innerHTML = `<button type="button" data-worker-chart-toggle aria-pressed="${on}"
++            title="${on ? 'Hide' : 'Show'} charts for ${esc(workerName(w.worker))}"
++            class="${on ? 'bg-kaspa-primary text-white' : 'bg-surface-1 text-white'} border border-card hover:border-kaspa-primary rounded-lg px-2 py-1 inline-flex items-center">${ICON}</button>`;
++        }
++      }
++      tr.insertBefore(td, tr.firstChild);
++    }
++  }
++
++  new MutationObserver(decorateRows).observe(body, { childList: true });
++  decorateRows();
++
++  // Capture phase: handle the button before the row's own click (which opens details).
++  document.addEventListener('click', (e) => {
++    const btn = e.target.closest && e.target.closest('[data-worker-chart-toggle]');
++    if (!btn) return;
++    e.stopPropagation();
++    e.preventDefault();
++    const tr = btn.closest('tr[data-row-kind="worker"]');
++    const w = tr && workerForRow(tr);
++    if (w) toggleWorker(w);
++  }, true);
++
++  function toggleWorker(w) {
++    const key = keyOf(w);
++    if (selected.has(key)) {
++      selected.delete(key);
++    } else {
++      if (selected.size >= MAX_SELECTED) {
++        const oldest = selected.keys().next().value;
++        selected.delete(oldest);
++      }
++      selected.set(key, w);
++    }
++    saveSelection();
++    // Refresh the buttons right away instead of waiting for the next table refresh
++    for (const td of body.querySelectorAll('td[data-chart-cell]')) td.remove();
++    decorateRows();
++    syncCards();
++    if (selected.has(key)) load(key, true);
++  }
++
++  // ---- Cards ----
++  function cardId(key) {
++    let h = 0;
++    for (let i = 0; i < key.length; i++) h = ((h << 5) - h + key.charCodeAt(i)) | 0;
++    return `wc${(h >>> 0).toString(36)}`;
++  }
++
++  function syncCards() {
++    area.classList.toggle('hidden', selected.size === 0);
++    const wanted = new Set([...selected.keys()].map(cardId));
++    for (const card of [...cardsEl.children]) {
++      if (!wanted.has(card.id)) card.remove();
++    }
++    for (const [key, w] of selected) {
++      const id = cardId(key);
++      if (document.getElementById(id)) continue;
++      const card = document.createElement('div');
++      card.id = id;
++      card.className = 'bg-surface-1 border border-card rounded-lg p-4';
++      card.setAttribute('data-worker-key', key);
++      card.innerHTML = `
++        <div class="flex items-start justify-between gap-3 mb-3">
++          <div class="min-w-0">
++            <div class="text-white font-semibold truncate">${esc(workerName(w.worker))}
++              <span class="text-xs text-gray-400 font-normal">${esc(w.instance ? `instance ${w.instance}` : '')}</span></div>
++            <div class="text-xs text-gray-500 truncate" title="${esc(w.wallet)}">${esc(shortWallet(w.wallet))}</div>
++          </div>
++          <button type="button" data-worker-chart-close class="bg-surface-2 border border-card hover:border-kaspa-primary rounded-lg px-2 py-1 text-xs text-white shrink-0">Hide</button>
++        </div>
++        <div class="grid grid-cols-2 lg:grid-cols-6 gap-2 mb-3 text-sm" data-wc-stats></div>
++        <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
++          <div class="min-w-0"><div class="text-xs text-gray-400 mb-1">Hashrate</div><div class="relative" data-wc-chart="hashrate" style="height:${CHART_H}px"></div></div>
++          <div class="min-w-0"><div class="text-xs text-gray-400 mb-1">Shares per minute
++            <span class="ml-2" style="color:var(--kaspa-primary)">■</span> accepted
++            <span class="ml-1" style="color:var(--warn)">■</span> stale
++            <span class="ml-1" style="color:var(--bad)">■</span> invalid</div>
++            <div class="relative" data-wc-chart="shares" style="height:${CHART_H}px"></div></div>
++          <div class="min-w-0"><div class="text-xs text-gray-400 mb-1">Difficulty (vardiff)</div><div class="relative" data-wc-chart="difficulty" style="height:${CHART_H}px"></div></div>
++        </div>`;
++      card.querySelector('[data-worker-chart-close]').addEventListener('click', () => toggleWorker(w));
++      cardsEl.appendChild(card);
++      renderCard(key);
++    }
++  }
++
++  // ---- Small SVG chart helpers (colors follow the theme variables) ----
++  // Round the axis top up to 1 / 1.5 / 2 / 3 / 4 / 6 / 8 x 10^n so the three gridlines get tidy labels
++  function niceTop(v) {
++    if (!(v > 0)) return 1;
++    const exp = Math.pow(10, Math.floor(Math.log10(v)));
++    for (const m of [1, 1.5, 2, 3, 4, 6, 8, 10]) if (m * exp >= v) return m * exp;
++    return 10 * exp;
++  }
++
++  function axisLabels(width, height, pad, t0, t1) {
++    let out = '';
++    const ticks = Math.max(2, Math.min(4, Math.floor((width - pad.l - pad.r) / 90)));
++    for (let i = 0; i <= ticks; i++) {
++      const t = t0 + ((t1 - t0) / ticks) * i;
++      const x = pad.l + ((t - t0) / Math.max(1, t1 - t0)) * (width - pad.l - pad.r);
++      const anchor = i === 0 ? 'start' : (i === ticks ? 'end' : 'middle');
++      const label = new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
++      out += `<text x="${x.toFixed(1)}" y="${height - 4}" text-anchor="${anchor}" style="fill:var(--text-dim)" font-size="10">${label}</text>`;
++    }
++    return out;
++  }
++
++  function yGrid(width, pad, y, lo, hi, fmt) {
++    let out = '';
++    for (let i = 0; i <= 3; i++) {
++      const v = lo + ((hi - lo) / 3) * i;
++      const yy = y(v).toFixed(1);
++      out += `<line x1="${pad.l}" x2="${width - pad.r}" y1="${yy}" y2="${yy}" style="stroke:var(--chart-grid)" stroke-width="1"/>`;
++      out += `<text x="${pad.l - 6}" y="${yy}" text-anchor="end" dominant-baseline="middle" style="fill:var(--text-dim)" font-size="10">${i === 0 && lo === 0 ? '0' : fmt(v)}</text>`;
++    }
++    return out;
++  }
++
++  function lineChart(el, pts, fmt, { step = false } = {}) {
++    const width = el.clientWidth;
++    if (!width) return;
++    if (pts.length < 2) {
++      el.innerHTML = '<div class="flex items-center justify-center h-full text-xs text-gray-400 text-center px-2">Collecting data. Points are recorded once a minute.</div>';
++      return;
++    }
++    const pad = { l: 80, r: 8, t: 8, b: 20 };
++    const innerW = width - pad.l - pad.r;
++    const innerH = CHART_H - pad.t - pad.b;
++    const vals = pts.map((p) => p[1]);
++    const hi = niceTop(Math.max(...vals) * 1.05);
++    const lo = 0;
++    const t0 = pts[0][0];
++    const t1 = Math.max(pts[pts.length - 1][0], t0 + 1);
++    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * innerW;
++    const y = (v) => pad.t + innerH - ((v - lo) / (hi - lo)) * innerH;
++    let d = `M${x(pts[0][0]).toFixed(1)},${y(pts[0][1]).toFixed(1)}`;
++    for (let i = 1; i < pts.length; i++) {
++      d += step
++        ? ` H${x(pts[i][0]).toFixed(1)} V${y(pts[i][1]).toFixed(1)}`
++        : ` L${x(pts[i][0]).toFixed(1)},${y(pts[i][1]).toFixed(1)}`;
++    }
++    const area = step ? '' : `<path d="${d} L${x(t1).toFixed(1)},${y(0).toFixed(1)} L${x(t0).toFixed(1)},${y(0).toFixed(1)} Z" style="fill:var(--kaspa-primary)" fill-opacity="0.12"/>`;
++    el.innerHTML = `<svg width="${width}" height="${CHART_H}" style="display:block">
++      ${yGrid(width, pad, y, lo, hi, fmt)}${axisLabels(width, CHART_H, pad, t0, t1)}
++      ${area}<path d="${d}" fill="none" style="stroke:var(--kaspa-primary)" stroke-width="1.8" stroke-linejoin="round"/></svg>`;
++  }
++
++  function sharesChart(el, pts, bucketSecs) {
++    const width = el.clientWidth;
++    if (!width) return;
++    if (pts.length < 2) {
++      el.innerHTML = '<div class="flex items-center justify-center h-full text-xs text-gray-400 text-center px-2">Collecting data. Points are recorded once a minute.</div>';
++      return;
++    }
++    const perMin = 60 / Math.max(60, bucketSecs);
++    const rows = pts.map((p) => [p[0], p[2] * perMin, p[3] * perMin, p[4] * perMin]);
++    const pad = { l: 80, r: 8, t: 8, b: 20 };
++    const innerW = width - pad.l - pad.r;
++    const innerH = CHART_H - pad.t - pad.b;
++    const hi = niceTop(Math.max(...rows.map((r) => r[1] + r[2] + r[3])) * 1.05);
++    const t0 = rows[0][0];
++    const t1 = Math.max(rows[rows.length - 1][0] + bucketSecs, t0 + 1);
++    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * innerW;
++    const y = (v) => pad.t + innerH - (v / hi) * innerH;
++    const bw = Math.max(1, (innerW / rows.length) * 0.75);
++    let bars = '';
++    for (const [t, a, s, i] of rows) {
++      const bx = x(t).toFixed(1);
++      let base = 0;
++      for (const [v, color] of [[a, 'var(--kaspa-primary)'], [s, 'var(--warn)'], [i, 'var(--bad)']]) {
++        if (v <= 0) continue;
++        const top = y(base + v);
++        bars += `<rect x="${bx}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(0.5, y(base) - top).toFixed(1)}" style="fill:${color}"/>`;
++        base += v;
++      }
++    }
++    const fmt = (v) => (v >= 100 ? v.toFixed(0) : v.toFixed(1));
++    el.innerHTML = `<svg width="${width}" height="${CHART_H}" style="display:block">
++      ${yGrid(width, pad, y, 0, hi, fmt)}${axisLabels(width, CHART_H, pad, t0, t1)}${bars}</svg>`;
++  }
++
++  function statChip(label, value) {
++    return `<div class="bg-surface-2 border border-card rounded-lg px-3 py-1.5 min-w-0">
++      <div class="text-xs text-gray-400">${esc(label)}</div>
++      <div class="text-white font-semibold tabular-nums truncate">${esc(value)}</div></div>`;
++  }
++
++  function renderCard(key) {
++    const card = cardsEl.querySelector(`[data-worker-key="${CSS.escape(key)}"]`);
++    if (!card) return;
++    const h = histories.get(key);
++    const pts = (h && Array.isArray(h.points)) ? h.points : [];
++    const live = liveWorker(key);
++
++    const hsVals = pts.map((p) => p[1]);
++    const avg = hsVals.length ? hsVals.reduce((a, b) => a + b, 0) / hsVals.length : 0;
++    const sum = (i) => pts.reduce((a, p) => a + (Number(p[i]) || 0), 0);
++    const acc = sum(2);
++    const st = sum(3);
++    const inv = sum(4);
++    const total = acc + st + inv;
++    const range = `${hours}H`;
++    const statsEl = card.querySelector('[data-wc-stats]');
++    if (statsEl) {
++      statsEl.innerHTML = [
++        statChip('Hashrate now', live ? fmtHs((live.hashrate || 0) * 1e9) : (hsVals.length ? fmtHs(hsVals[hsVals.length - 1]) : '-')),
++        statChip(`Average (${range})`, hsVals.length ? fmtHs(avg) : '-'),
++        statChip(`Accepted (${range})`, total ? String(acc) : (pts.length ? '0' : '-')),
++        statChip(`Stale (${range})`, total ? `${st} (${((st / total) * 100).toFixed(2)}%)` : '-'),
++        statChip(`Invalid (${range})`, total ? `${inv} (${((inv / total) * 100).toFixed(2)}%)` : '-'),
++        statChip('Status', live && live.status ? live.status : 'not connected'),
++      ].join('');
++    }
++    if (h && h.error && !pts.length) {
++      for (const el of card.querySelectorAll('[data-wc-chart]')) {
++        el.innerHTML = `<div class="flex items-center justify-center h-full text-xs text-gray-400">History unavailable (${esc(h.error)})</div>`;
++      }
++      return;
++    }
++    const bucketSecs = (h && h.bucketSecs) || 60;
++    lineChart(card.querySelector('[data-wc-chart="hashrate"]'), pts.map((p) => [p[0], p[1]]), fmtHs);
++    sharesChart(card.querySelector('[data-wc-chart="shares"]'), pts, bucketSecs);
++    lineChart(card.querySelector('[data-wc-chart="difficulty"]'), pts.filter((p) => p[5] > 0).map((p) => [p[0], p[5]]), fmtDiff, { step: true });
++  }
++
++  async function load(key, force) {
++    const w = selected.get(key);
++    if (!w) return;
++    const h = histories.get(key) || {};
++    const due = Date.now() - (h.fetchedAt || 0) >= FETCH_EVERY_MS;
++    if (h.inflight || (!force && !due && h.hours === hours)) return;
++    h.inflight = true;
++    histories.set(key, h);
++    try {
++      const params = new URLSearchParams({ instance: w.instance, worker: w.worker, wallet: w.wallet, hours });
++      const res = await fetch(`api/worker_history?${params}`, { cache: 'no-store' });
++      if (!res.ok) throw new Error(res.status === 404 ? 'needs the updated bridge' : `HTTP ${res.status}`);
++      const data = await res.json();
++      h.points = Array.isArray(data.points) ? data.points : [];
++      h.bucketSecs = Number(data.bucketSecs) || 60;
++      h.hours = hours;
++      h.error = '';
++    } catch (e) {
++      h.error = String(e.message || e);
++    } finally {
++      h.fetchedAt = Date.now();
++      h.inflight = false;
++      renderCard(key);
++    }
++  }
++
++  // ---- Range buttons, hide all, refresh loop ----
++  const rangeBtns = Array.from(document.querySelectorAll('[data-worker-chart-range]'));
++  function paintRange() {
++    for (const b of rangeBtns) {
++      const on = b.getAttribute('data-worker-chart-range') === hours;
++      b.classList.toggle('bg-kaspa-primary', on);
++      b.classList.toggle('bg-surface-1', !on);
++    }
++  }
++  for (const b of rangeBtns) {
++    b.addEventListener('click', () => {
++      hours = b.getAttribute('data-worker-chart-range');
++      try { localStorage.setItem(RANGE_KEY, hours); } catch { /* ignore */ }
++      paintRange();
++      for (const key of selected.keys()) load(key, true);
++    });
++  }
++  const closeAll = document.getElementById('workerChartsCloseAll');
++  if (closeAll) {
++    closeAll.addEventListener('click', () => {
++      selected.clear();
++      saveSelection();
++      for (const td of body.querySelectorAll('td[data-chart-cell]')) td.remove();
++      decorateRows();
++      syncCards();
++    });
++  }
++
++  let resizeTimer;
++  window.addEventListener('resize', () => {
++    clearTimeout(resizeTimer);
++    resizeTimer = setTimeout(() => { for (const key of selected.keys()) renderCard(key); }, 150);
++  });
++  const toggle = document.querySelector('[data-collapsible-toggle="workers"]');
++  if (toggle) toggle.addEventListener('click', () => setTimeout(() => { for (const key of selected.keys()) renderCard(key); }, 60));
++
++  // Live stat chips follow the 2 s table refresh; history is refetched once a minute.
++  setInterval(() => {
++    if (document.hidden || !selected.size) return;
++    for (const key of selected.keys()) {
++      load(key, false);
++      const card = cardsEl.querySelector(`[data-worker-key="${CSS.escape(key)}"]`);
++      const live = liveWorker(key);
++      if (card && live) {
++        const first = card.querySelector('[data-wc-stats] > div:first-child .tabular-nums');
++        if (first) first.textContent = fmtHs((live.hashrate || 0) * 1e9);
++      }
++    }
++  }, 2000);
++
++  paintRange();
++  syncCards();
++  for (const key of selected.keys()) load(key, true);
 +})();
 diff --git a/bridge/static/raw.html b/bridge/static/raw.html
 index 7c04342..f170c99 100644

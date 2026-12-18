@@ -2,7 +2,7 @@ manifestVersion: 1
 id: maker-kaspa-stratum
 category: finance
 name: Kaspa Stratum Bridge
-version: "2.1.0-4"
+version: "2.1.0-5"
 tagline: Solo-mine Kaspa to your own Rusty Kaspad node
 icon: https://getumbrel.github.io/umbrel-apps-gallery/rusty-kaspad/icon.svg
 description: >-
@@ -31,9 +31,10 @@ description: >-
   Open the app to see a hashrate chart, shares and blocks per worker, and look up the
   full balance of any Kaspa address from your own node.
 releaseNotes: >-
-  New KAS Market chart in the Metrics panel: the KAS/USD price trend over 1D, 7D or 30D,
-  with the change, low and high for the range (data from CoinGecko, fetched by your browser).
-  The Metrics and Best Difficulty panels now stretch so their bottoms line up.
+  Workers panel moved up, right under Hashrate. Each worker row now has a chart button:
+  turn it on to see that worker's hashrate, shares per minute (accepted, stale, invalid)
+  and difficulty over 1H, 6H or 24H, and turn it off again from the row or the card.
+  The Download CSV buttons are hidden.
 developer: Kaspa developers
 website: https://kaspa.org
 dependencies:
