@@ -1,0 +1,42 @@
+manifestVersion: 1
+id: maker-support-fins
+name: Support Fins
+tagline: Bake breakaway support fins into STL and 3MF parts
+icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-support-fins/icon.svg
+category: files
+version: "1.0.20-1"
+port: 8731
+description: >-
+  Support Fins lets you print a part in its strongest orientation without slicer
+  supports. Tip the part on edge and it adds breakaway support fins, with tines that
+  grip the part, straight into the STL or 3MF, so it prints the same in any slicer
+  with supports turned off.
+
+
+  Import an STL, 3MF, STEP or OBJ, rotate it, and watch the overhang, bed contact and
+  height readouts update live. Point at the load direction to score orientations for
+  strength, add sway braces for tall parts or gussets under overhangs, then export.
+  Calibration test prints tune the fins to your printer and filament.
+
+
+  All processing runs in your browser; this app only serves the page, and every
+  library is bundled, so it works with no internet access.
+
+
+  Self-hosted build of the open-source Support Fins project (MIT), without the plugin
+  downloads menu and the GitHub and Ko-fi buttons.
+developer: Matthew Trahan (Support Fins)
+website: https://printfins.com
+submitter: TechCipherNinja
+submission: https://github.com/TechCipherNinja/stlTexturizer
+repo: https://github.com/gittrahan/support-fins
+support: https://github.com/TechCipherNinja/stlTexturizer/issues
+gallery:
+  - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-support-fins/screenshot-1.jpg
+  - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-support-fins/screenshot-2.jpg
+releaseNotes: >-
+  Self-hosted Umbrel build of Support Fins 1.0.20 with all libraries bundled for offline use.
+dependencies: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
