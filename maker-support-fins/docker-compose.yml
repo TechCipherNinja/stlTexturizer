@@ -1,0 +1,15 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      # Format: <app-id>_<docker-service-name>_1
+      APP_HOST: maker-support-fins_web_1
+      APP_PORT: 8080
+
+  web:
+    # Built and pushed by .github/workflows/support-fins.yml (linux/amd64 + linux/arm64).
+    # After a new build, update the tag and bump "version" in umbrel-app.yml so Umbrel
+    # offers the update.
+    image: ghcr.io/techcipherninja/support-fins:v1.0.20-1
+    restart: on-failure
