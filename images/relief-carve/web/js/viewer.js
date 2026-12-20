@@ -58,7 +58,7 @@ export class Viewer {
   setColor(hex) { this.material.color.set(hex); }
 
   // grid: Float32 heights in mm (row 0 = top/max Y), spacing res. zOffset is added.
-  // split: { z, a, b } colours vertices below/above z (two-colour print preview)
+  // split: { z | mask, a, b } colours vertices below/above z, or by a per-sample mask
   showSurface(grid, nx, ny, res, zOffset = 0, frame = false, split = null) {
     const step = Math.max(1, Math.ceil(Math.max(nx, ny) / MAX_SIDE));
     const xs = [], ys = [];
@@ -95,7 +95,10 @@ export class Viewer {
       const ca = new THREE.Color(split.a), cb = new THREE.Color(split.b);
       const col = new Float32Array(mx * my * 3);
       for (let k = 0; k < mx * my; k++) {
-        const c = pos[k * 3 + 2] > split.z * this.exaggerate + 1e-4 ? cb : ca;
+        const hi = split.mask
+          ? split.mask[ys[Math.floor(k / mx)] * nx + xs[k % mx]] === 1
+          : pos[k * 3 + 2] > split.z * this.exaggerate + 1e-4;
+        const c = hi ? cb : ca;
         col[k * 3] = c.r; col[k * 3 + 1] = c.g; col[k * 3 + 2] = c.b;
       }
       geo.setAttribute('color', new THREE.BufferAttribute(col, 3));

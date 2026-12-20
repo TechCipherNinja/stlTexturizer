@@ -86,7 +86,7 @@ const PERSIST = [
   'roughPlunge', 'roughRpm', 'finishOn', 'finishTool', 'finishStep', 'finishDir', 'finishStepdown',
   'finishFeed', 'finishPlunge', 'finishRpm', 'jog', 'endZ', 'spindleMode', 'dwell', 'theme', 'lockAspect',
   'pShape', 'pTol', 'pHole', 'pHoleD', 'pHoleM', 'pBase', 'lMin', 'lMax', 'lFrameW', 'lFrameT', 'lGamma',
-  'lSmooth', 'lMirror', 'pBase2', 'pSplit', 'pColA', 'pColB',
+  'lSmooth', 'lMirror', 'pBase2', 'pSplit', 'pColA', 'pColB', 'pSides', 'pSideW',
 ];
 let saveTimer = 0;
 function collectSettings() {
@@ -143,7 +143,7 @@ function refreshView(frame = false) {
   const zTop = r.depth + num('topOffset');
   if (state.view === 'print' && state.print) {
     const pr = state.print;
-    const split = pr.previewSplit != null ? { z: pr.previewSplit, a: $('pColA').value, b: $('pColB').value } : null;
+    const split = pr.previewSplit != null ? { mask: pr.previewSplit, a: $('pColA').value, b: $('pColB').value } : null;
     viewer.showSurface(pr.preview, r.nx, r.ny, r.res, 0, frame, split);
     viewer.clearToolpaths();
     return;
@@ -781,6 +781,8 @@ function printParams() {
     hole: $('pHole').checked ? { d: num('pHoleD'), margin: num('pHoleM') } : null,
     base: mode === 'twocolor' ? num('pBase2') : num('pBase'),
     split: num('pSplit') * depth,
+    sides: $('pSides').value,
+    sideWidth: num('pSideW'),
     litho: {
       min: num('lMin'), max: num('lMax'), frameW: num('lFrameW'), frameT: num('lFrameT'),
       gamma: num('lGamma'), smooth: num('lSmooth'), mirror: $('lMirror').checked,
@@ -843,6 +845,12 @@ function renderPrintResults() {
     const p = document.createElement('p');
     p.className = 'summary';
     p.textContent = `Color change at Z = ${fmt(pr.colorChangeZ, 2)} mm. For a single extruder, pause at the first layer above this height.`;
+    div.appendChild(p);
+  }
+  if (pr.colorChangeNote) {
+    const p = document.createElement('p');
+    p.className = 'summary';
+    p.textContent = pr.colorChangeNote;
     div.appendChild(p);
   }
   const btns = document.createElement('div');
@@ -993,6 +1001,8 @@ async function init() {
   bindPrintRange('lSmooth', ' mm', 2);
   $('pSplit').addEventListener('input', () => { updateSplitLabel(); invalidatePrint(); saveSettings(); });
   $('pHole').addEventListener('change', () => { $('pHoleRow').hidden = !$('pHole').checked; });
+  $('pSides').addEventListener('change', () => { $('pSideWRow').hidden = $('pSides').value === 'split'; });
+  $('pSideWRow').hidden = $('pSides').value === 'split';
   for (const id of ['pColA', 'pColB']) $(id).addEventListener('input', () => { if (state.view === 'print') refreshView(); });
   $('buildPrint').addEventListener('click', buildPrint);
   $('pHoleRow').hidden = !$('pHole').checked;

@@ -14,7 +14,8 @@ Image → high-resolution CNC relief, packaged for umbrelOS (`maker-relief-carve
   machine `A400`) so the touchscreen shows the thumbnail, size and time.
 - **3D printing**: relief prints, lithophanes (dark = thick, frame, optional mirror, backlit
   preview) and two-color splits (base body + raised body for dual extrusion, plus the Z
-  height for a single-extruder filament change). Rectangle, circle, oval or image-outline
+  height for a single-extruder filament change), optionally with the side walls wrapped in
+  one color by a full-height skin. Rectangle, circle, oval or image-outline
   shapes, optional hanging hole. Meshes are watertight and adaptively simplified (RTIN, the
   scheme behind Mapbox's Martini) to a chosen tolerance; output as STL per body and a 3MF
   with all parts in place.
