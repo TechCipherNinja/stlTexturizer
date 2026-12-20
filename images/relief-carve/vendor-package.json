@@ -1,0 +1,9 @@
+{
+  "name": "relief-carve-vendor",
+  "private": true,
+  "description": "Browser libraries bundled into the image at build time",
+  "dependencies": {
+    "three": "0.170.0",
+    "fflate": "0.8.2"
+  }
+}

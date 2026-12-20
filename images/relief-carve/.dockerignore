@@ -1,0 +1,4 @@
+tests/
+web/vendor/
+*.md
+package.json

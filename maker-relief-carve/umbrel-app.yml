@@ -1,0 +1,42 @@
+manifestVersion: 1
+id: maker-relief-carve
+name: Relief Carve
+tagline: Turn any image into a CNC relief for Fusion 360 or the Snapmaker Artisan
+icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/icon.svg
+category: files
+version: "1.0.0"
+port: 8733
+description: >-
+  Relief Carve turns a photo, logo or drawing into a high-resolution 3D relief for CNC
+  carving. Pick brightness-to-height for logos and line art, or the built-in AI depth
+  model for photos of people, pets and objects, then shape it with depth, background
+  cutoff, height curve, smoothing, sharpening, fine photo detail and a flat frame rim.
+
+
+  Finish the toolpaths in Fusion 360 with a watertight STL (or a 16-bit PNG height map
+  for Vectric, Carveco and similar), or finish them right here for the Snapmaker Artisan's
+  200W CNC module: roughing with a flat end mill, then finishing with a ball end mill,
+  V-bit or tapered ball nose, saved as .cnc files with the Artisan header Luban writes.
+  Snapmaker's standard bits come with their official feed rates, and you can add your own
+  bits, which are saved on your Umbrel. A simulated cut shows what each bit will leave.
+
+
+  The AI depth model (Depth Anything V2 Small, Apache-2.0) runs on your Umbrel's CPU.
+  Everything else runs in your browser, and every library is bundled, so it works with
+  no internet access.
+developer: TechCipherNinja
+website: https://github.com/TechCipherNinja/stlTexturizer
+submitter: TechCipherNinja
+submission: https://github.com/TechCipherNinja/stlTexturizer
+repo: https://github.com/TechCipherNinja/stlTexturizer/tree/main/images/relief-carve
+support: https://github.com/TechCipherNinja/stlTexturizer/issues
+gallery:
+  - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-1.jpg
+  - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-2.jpg
+releaseNotes: >-
+  First release: brightness and AI depth reliefs, STL and 16-bit PNG export, and
+  roughing + finishing G-code for the Snapmaker Artisan with a custom bit library.
+dependencies: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""

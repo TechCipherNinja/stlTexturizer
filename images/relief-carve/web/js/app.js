@@ -1,0 +1,812 @@
+import { Viewer } from './viewer.js';
+import { gridSize, luminance, alphaMask } from './relief.js';
+import { stlTriangles } from './export.js';
+import {
+  MATERIALS, TYPE_LABELS, allTools, toolById, customTools, loadCustomTools, saveCustomTools,
+  feedsFor, describeTool, detailRadius, validateTool,
+} from './tools.js';
+
+const $ = (id) => document.getElementById(id);
+const fmt = (v, d = 1) => Number(v).toFixed(d);
+const fmtTime = (s) => {
+  const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+  return h ? `${h} h ${m} min` : `${Math.max(1, m)} min`;
+};
+const fmtBytes = (b) => (b > 1e6 ? `${fmt(b / 1e6)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`);
+
+// ------------------------------------------------------------------ state
+const state = {
+  version: 'dev',
+  depthAvailable: false,
+  image: null,       // ImageBitmap
+  imageBlob: null,   // what we send to the depth model
+  imageName: 'relief',
+  source: 'gray',
+  depth: null,       // { data, w, h, size }
+  relief: null,      // { H, nx, ny, res, depth }
+  toolpaths: null,   // { ops, sim, simNx, simNy }
+  view: 'relief',
+};
+
+// ------------------------------------------------------------------ worker
+const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+let nextId = 1;
+const pending = new Map();
+worker.onmessage = (e) => {
+  const m = e.data;
+  const p = pending.get(m.id);
+  if (!p) return;
+  if (m.type === 'progress') { p.onProgress?.(m.value, m.label); return; }
+  pending.delete(m.id);
+  if (m.type === 'error') p.reject(new Error(m.message));
+  else p.resolve(m);
+};
+worker.onerror = (e) => setStatus(`Worker error: ${e.message}`, true);
+function call(type, payload = {}, transfer = [], onProgress) {
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject, onProgress });
+    worker.postMessage({ type, id, ...payload }, transfer);
+  });
+}
+
+// ------------------------------------------------------------------ UI helpers
+function setStatus(text, err = false) {
+  const el = $('status');
+  el.textContent = text || '';
+  el.classList.toggle('err', !!err);
+}
+function showProgress(value, label) {
+  const el = $('progress');
+  if (value == null) { el.hidden = true; return; }
+  el.hidden = false;
+  el.querySelector('span').style.width = `${Math.round(value * 100)}%`;
+  el.querySelector('em').textContent = label || '';
+}
+function download(bytes, name, type) {
+  const blob = bytes instanceof Blob ? bytes : new Blob([bytes], { type });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+const safeName = (s) => (s || 'relief').replace(/\.[^.]+$/, '').replace(/[^\p{L}\p{N} _.-]+/gu, '').trim().replace(/\s+/g, '-').slice(0, 60) || 'relief';
+const num = (id) => parseFloat($(id).value);
+
+// ------------------------------------------------------------------ settings persistence
+const PERSIST = [
+  'widthMm', 'res', 'aiSize', 'depthMm', 'invert', 'background', 'gamma', 'smoothMm', 'sharpen',
+  'photoDetail', 'frameMm', 'useAlpha', 'stlBase', 'material', 'origin', 'topOffset', 'safeZ',
+  'edges', 'roughOn', 'roughTool', 'roughStepPct', 'roughStepdown', 'roughAllow', 'roughFeed',
+  'roughPlunge', 'roughRpm', 'finishOn', 'finishTool', 'finishStep', 'finishDir', 'finishStepdown',
+  'finishFeed', 'finishPlunge', 'finishRpm', 'jog', 'endZ', 'spindleMode', 'dwell', 'theme', 'lockAspect',
+];
+let saveTimer = 0;
+function collectSettings() {
+  const s = {};
+  for (const id of PERSIST) {
+    const el = $(id);
+    if (!el) continue;
+    s[id] = el.type === 'checkbox' ? el.checked : el.value;
+  }
+  return s;
+}
+function applySettings(s) {
+  for (const id of PERSIST) {
+    if (!(id in s)) continue;
+    const el = $(id);
+    if (!el) continue;
+    if (el.type === 'checkbox') el.checked = !!s[id];
+    else if (el.tagName === 'SELECT') {
+      if ([...el.options].some((o) => o.value === String(s[id]))) el.value = s[id];
+    } else el.value = s[id];
+  }
+}
+function saveSettings() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const s = collectSettings();
+    try { localStorage.setItem('reliefCarve', JSON.stringify(s)); } catch { /* storage off */ }
+    fetch('api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(s) }).catch(() => {});
+  }, 600);
+}
+async function loadSettings() {
+  let s = null;
+  try { const r = await fetch('api/settings'); if (r.ok) s = await r.json(); } catch { /* no server */ }
+  if (!s || !Object.keys(s).length) {
+    try { s = JSON.parse(localStorage.getItem('reliefCarve') || 'null'); } catch { s = null; }
+  }
+  if (s) applySettings(s);
+}
+
+// ------------------------------------------------------------------ viewer
+const viewer = new Viewer($('viewer'));
+function applyTheme() {
+  const t = $('theme').value;
+  document.documentElement.dataset.theme = t;
+  viewer.setBackground(t === 'dark');
+}
+
+function refreshView(frame = false) {
+  const r = state.relief;
+  if (!r) return;
+  const W = (r.nx - 1) * r.res, Hh = (r.ny - 1) * r.res;
+  const zTop = r.depth + num('topOffset');
+  if (state.view === 'sim' && state.toolpaths) {
+    const t = state.toolpaths;
+    viewer.showSurface(t.sim, t.simNx, t.simNy, W / (t.simNx - 1), zTop, frame);
+  } else {
+    viewer.showSurface(r.H, r.nx, r.ny, r.res, 0, frame);
+  }
+  if ($('showPaths').checked && state.toolpaths) {
+    viewer.showToolpaths(state.toolpaths.ops.map((o) => shiftZ(o.moves, zTop)));
+  } else viewer.clearToolpaths();
+  void Hh;
+}
+function shiftZ(moves, dz) {
+  const m = moves.slice();
+  for (let q = 3; q < m.length; q += 4) m[q] += dz;
+  return m;
+}
+
+// ------------------------------------------------------------------ image loading
+async function loadImage(file) {
+  if (!file || !file.type.startsWith('image/')) { setStatus('That file is not an image.', true); return; }
+  let bmp;
+  try {
+    bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch {
+    setStatus('Could not read that image.', true);
+    return;
+  }
+  state.image = bmp;
+  state.imageName = file.name || 'pasted';
+  state.depth = null;
+  state.imageBlob = await shrinkForModel(bmp, file);
+  $('thumb').src = URL.createObjectURL(file);
+  $('thumb').hidden = false;
+  $('dropText').textContent = 'Drop or click to replace';
+  $('imgInfo').textContent = `${state.imageName} · ${bmp.width} × ${bmp.height} px`;
+  $('viewEmpty').hidden = true;
+  if ($('lockAspect').checked) syncSize('widthMm');
+  updateAiStatus();
+  if (state.source === 'depth') await runDepth();
+  else scheduleRelief(true);
+}
+
+// The model never needs more than 2048 px; big phone photos are shrunk before upload.
+async function shrinkForModel(bmp, file) {
+  const max = 2048;
+  if (Math.max(bmp.width, bmp.height) <= max && file.size < 12e6) return file;
+  const s = max / Math.max(bmp.width, bmp.height);
+  const c = new OffscreenCanvas(Math.round(bmp.width * s), Math.round(bmp.height * s));
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  return c.convertToBlob({ type: 'image/png' });
+}
+
+function syncSize(changed) {
+  const img = state.image;
+  if (!img || !$('lockAspect').checked) { updateGridInfo(); return; }
+  const aspect = img.height / img.width;
+  if (changed === 'widthMm') $('heightMm').value = fmt(num('widthMm') * aspect, 1);
+  else $('widthMm').value = fmt(num('heightMm') / aspect, 1);
+  updateGridInfo();
+}
+
+function currentGrid() {
+  const res = num('res');
+  const W = Math.min(400, Math.max(5, num('widthMm') || 150));
+  const H = Math.min(400, Math.max(5, num('heightMm') || 100));
+  return { res, W, H, ...gridSize(W, H, res) };
+}
+
+function updateGridInfo() {
+  const g = currentGrid();
+  const mp = (g.nx * g.ny) / 1e6;
+  $('gridInfo').textContent = `${g.nx} × ${g.ny} samples (${fmt(mp, 1)} M). The Artisan's work area is about 400 × 400 mm.`;
+  $('gridInfo').classList.toggle('warn', mp > 16);
+  // STL spacing options: multiples of the grid
+  const sel = $('stlStep');
+  const prev = sel.value;
+  sel.innerHTML = '';
+  for (const k of [1, 2, 3, 4, 6, 8]) {
+    const o = document.createElement('option');
+    o.value = k;
+    o.textContent = `${fmt(g.res * k, 2)} mm${k === 1 ? ' (full)' : ''}`;
+    sel.appendChild(o);
+  }
+  sel.value = [...sel.options].some((o) => o.value === prev) ? prev : String(Math.max(1, Math.round(0.2 / g.res)) > 8 ? 8 : Math.max(1, Math.round(0.2 / g.res)));
+  updateStlInfo();
+}
+
+function updateStlInfo() {
+  const r = state.relief;
+  const g = r || currentGrid();
+  const tris = stlTriangles(g.nx, g.ny, Number($('stlStep').value) || 1);
+  $('stlInfo').textContent = `${(tris / 1e6).toFixed(2)} M triangles, about ${fmtBytes(84 + tris * 50)}.` +
+    (tris > 4e6 ? ' Large for Fusion; a coarser spacing will import faster.' : '');
+  $('stlInfo').classList.toggle('warn', tris > 4e6);
+}
+
+// ------------------------------------------------------------------ height source + AI depth
+function setSource(src) {
+  state.source = src;
+  document.querySelectorAll('[data-source]').forEach((b) => {
+    const on = b.dataset.source === src;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-checked', on);
+  });
+  $('aiBox').hidden = src !== 'depth';
+  $('photoDetailRow').hidden = src !== 'depth';
+  $('sourceHint').textContent = src === 'depth'
+    ? 'An AI model estimates the 3D shape from the photo (near = high). Best for photos of people, pets and objects.'
+    : 'Bright = high, dark = low. Best for logos, line art and images made for carving.';
+  if (src === 'depth' && state.image && !depthMatches()) runDepth();
+  else scheduleRelief();
+}
+const depthMatches = () => state.depth && state.depth.size === Number($('aiSize').value) && state.depth.image === state.image;
+
+function updateAiStatus(text) {
+  const btn = $('runAi');
+  btn.disabled = !state.image || !state.depthAvailable;
+  if (!state.depthAvailable) { $('aiStatus').textContent = 'The AI depth model is not installed on this server.'; return; }
+  if (text) { $('aiStatus').textContent = text; return; }
+  $('aiStatus').textContent = depthMatches() ? `Depth ready (${state.depth.w} × ${state.depth.h}, ${state.depth.seconds} s).` : (state.image ? 'Runs on your Umbrel. High takes about 5–40 s depending on its CPU.' : 'Load an image first.');
+}
+
+async function runDepth() {
+  if (!state.image || !state.depthAvailable) { updateAiStatus(); return; }
+  const size = Number($('aiSize').value);
+  $('runAi').disabled = true;
+  updateAiStatus('Estimating depth on your Umbrel…');
+  showProgress(0.15, 'AI depth: running the model on your Umbrel');
+  const t0 = performance.now();
+  try {
+    const r = await fetch(`api/depth?size=${size}`, { method: 'POST', body: state.imageBlob });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    const w = Number(r.headers.get('X-Width')), h = Number(r.headers.get('X-Height'));
+    const data = new Float32Array(await r.arrayBuffer());
+    if (data.length !== w * h) throw new Error('Unexpected depth size');
+    state.depth = { data, w, h, size, image: state.image, seconds: fmt((performance.now() - t0) / 1000, 1) };
+    updateAiStatus();
+    scheduleRelief(true);
+  } catch (err) {
+    updateAiStatus(`AI depth failed: ${err.message}`);
+    setStatus('AI depth failed', true);
+  } finally {
+    showProgress(null);
+    $('runAi').disabled = !state.image;
+  }
+}
+
+// ------------------------------------------------------------------ relief build
+let reliefTimer = 0, reliefBusy = false, reliefAgain = false;
+function scheduleRelief(frame = false) {
+  clearTimeout(reliefTimer);
+  reliefTimer = setTimeout(() => buildRelief(frame), 120);
+}
+
+function sampleImage(nx, ny) {
+  const c = new OffscreenCanvas(nx, ny);
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(state.image, 0, 0, nx, ny);
+  const px = ctx.getImageData(0, 0, nx, ny).data;
+  return { gray: luminance(px, nx * ny), alpha: alphaMask(px, nx * ny) };
+}
+
+function reliefOptions() {
+  return {
+    source: state.source === 'depth' && depthMatches() ? 'depth' : 'gray',
+    invert: $('invert').checked,
+    background: num('background'),
+    useAlpha: $('useAlpha').checked,
+    smoothMm: num('smoothMm'),
+    photoDetail: num('photoDetail'),
+    sharpen: num('sharpen'),
+    gamma: num('gamma'),
+    depthMm: num('depthMm'),
+    frameMm: num('frameMm'),
+  };
+}
+
+async function buildRelief(frame) {
+  if (!state.image) return;
+  if (reliefBusy) { reliefAgain = true; return; }
+  reliefBusy = true;
+  const g = currentGrid();
+  if (g.nx * g.ny > 40e6) {
+    setStatus('That size and resolution is too large; pick a coarser resolution.', true);
+    reliefBusy = false;
+    return;
+  }
+  setStatus('Building relief…');
+  try {
+    const { gray, alpha } = sampleImage(g.nx, g.ny);
+    const payload = { nx: g.nx, ny: g.ny, res: g.res, opt: reliefOptions(), gray, alpha };
+    const transfer = [gray.buffer, alpha.buffer];
+    if (payload.opt.source === 'depth') {
+      payload.depth = state.depth.data.slice();
+      payload.dw = state.depth.w; payload.dh = state.depth.h;
+      transfer.push(payload.depth.buffer);
+    }
+    const r = await call('relief', payload, transfer);
+    state.relief = { H: r.H, nx: r.nx, ny: r.ny, res: r.res, depth: payload.opt.depthMm };
+    invalidateToolpaths();
+    refreshView(frame);
+    $('dlStl').disabled = $('dlPng').disabled = false;
+    $('generate').disabled = !(($('roughOn').checked) || $('finishOn').checked);
+    updateStlInfo();
+    setStatus(`Relief ${fmt((r.nx - 1) * r.res)} × ${fmt((r.ny - 1) * r.res)} × ${fmt(payload.opt.depthMm)} mm`);
+  } catch (err) {
+    setStatus(`Relief failed: ${err.message}`, true);
+  } finally {
+    reliefBusy = false;
+    if (reliefAgain) { reliefAgain = false; buildRelief(false); }
+  }
+}
+
+function invalidateToolpaths() {
+  if (!state.toolpaths) return;
+  state.toolpaths = null;
+  $('results').innerHTML = '<p class="hint">Settings changed: generate the toolpaths again.</p>';
+  const simBtn = document.querySelector('[data-view="sim"]');
+  simBtn.disabled = true;
+  $('showPaths').disabled = true;
+  $('showPaths').checked = false;
+  if (state.view === 'sim') setView('relief');
+  viewer.clearToolpaths();
+}
+
+function setView(v) {
+  state.view = v;
+  document.querySelectorAll('[data-view]').forEach((b) => {
+    const on = b.dataset.view === v;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-checked', on);
+  });
+  refreshView();
+}
+
+// ------------------------------------------------------------------ bits / tools UI
+function fillToolSelect(sel, filter) {
+  const prev = sel.value;
+  sel.innerHTML = '';
+  const groups = [['Snapmaker standard', allTools().filter((t) => !t.custom && filter(t))], ['My bits', allTools().filter((t) => t.custom && filter(t))]];
+  for (const [label, list] of groups) {
+    if (!list.length) continue;
+    const og = document.createElement('optgroup');
+    og.label = label;
+    for (const t of list) {
+      const o = document.createElement('option');
+      o.value = t.id;
+      o.textContent = t.name;
+      og.appendChild(o);
+    }
+    sel.appendChild(og);
+  }
+  if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+}
+function refreshToolSelects() {
+  fillToolSelect($('roughTool'), (t) => t.type === 'flat' || t.type === 'ball');
+  fillToolSelect($('finishTool'), () => true);
+  if (!$('roughTool').value) $('roughTool').value = 'sm-flat-3.175';
+  if (!$('finishTool').value) $('finishTool').value = 'sm-ball-3.175';
+  renderCustomList();
+}
+
+function applyFeeds(prefix) {
+  const t = toolById($(`${prefix}Tool`).value);
+  if (!t) return;
+  const f = feedsFor(t, $('material').value);
+  $(`${prefix}Feed`).value = f.feed;
+  $(`${prefix}Plunge`).value = f.plunge;
+  $(`${prefix}Rpm`).value = f.rpm;
+  if (prefix === 'rough') $('roughStepdown').value = f.stepdown;
+  else $('finishStepdown').value = f.stepdown;
+  if (prefix === 'finish') {
+    // sensible finishing stepover: ~8% of a ball, the tip size for pointed bits
+    const d = t.type === 'ball' || t.type === 'flat' ? t.diameter * 0.08 : Math.max(0.08, (t.tipDiameter || 0.2) * 0.6);
+    $('finishStep').value = fmt(Math.max(d, 0.05), 2);
+  }
+  describeOps();
+}
+
+function describeOps() {
+  for (const p of ['rough', 'finish']) {
+    const t = toolById($(`${p}Tool`).value);
+    const el = $(`${p}Desc`);
+    if (!t) { el.textContent = ''; continue; }
+    el.textContent = describeTool(t) + (t.estimated ? ' · feeds are a cautious starting point' : '') +
+      (t.custom ? ' · your bit' : '');
+  }
+  $('roughCard').classList.toggle('off', !$('roughOn').checked);
+  $('finishCard').classList.toggle('off', !$('finishOn').checked);
+  $('finishStepdownRow').hidden = $('roughOn').checked;
+  const t = toolById($('finishTool').value);
+  const s = num('finishStep');
+  let msg = '';
+  if (t && s > 0) {
+    if (t.type === 'ball') {
+      const R = t.diameter / 2;
+      msg = `Scallop height on flat areas ≈ ${fmt(R - Math.sqrt(Math.max(0, R * R - (s / 2) ** 2)), 3)} mm. `;
+    }
+    msg += `Smallest detail this bit can carve ≈ ${fmt(detailRadius(t) * 2, 2)} mm wide.`;
+    const res = state.relief?.res ?? num('res');
+    if (s < res - 1e-9) msg += ` Stepover is below the ${res} mm resolution, so it will be ${res} mm.`;
+  }
+  $('scallop').textContent = msg;
+  $('generate').disabled = !state.relief || !($('roughOn').checked || $('finishOn').checked);
+}
+
+function renderCustomList() {
+  const ul = $('customList');
+  ul.innerHTML = '';
+  const list = customTools();
+  if (!list.length) {
+    const li = document.createElement('li');
+    li.innerHTML = '<small>No custom bits yet.</small>';
+    ul.appendChild(li);
+    return;
+  }
+  for (const t of list) {
+    const li = document.createElement('li');
+    const info = document.createElement('div');
+    const name = document.createElement('span');
+    name.textContent = t.name;
+    const small = document.createElement('small');
+    small.textContent = describeTool(t);
+    info.append(name, small);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'small';
+    btn.textContent = 'Edit';
+    btn.onclick = () => openToolDialog(t);
+    li.append(info, btn);
+    ul.appendChild(li);
+  }
+}
+
+let editingTool = null;
+function openToolDialog(t) {
+  editingTool = t || null;
+  $('toolDialogTitle').textContent = t ? 'Edit bit' : 'Add a custom bit';
+  const f = t ? feedsFor(t, 'beech') : { feed: 300, plunge: 150, stepdown: 0.5, rpm: 18000 };
+  $('t_name').value = t?.name || '';
+  $('t_type').value = t?.type || 'taperedball';
+  $('t_diameter').value = t?.diameter ?? 3.175;
+  $('t_tip').value = t?.tipDiameter ?? 0.5;
+  $('t_angle').value = t?.angle ?? 10;
+  $('t_flute').value = t?.fluteLength ?? 12;
+  $('t_feed').value = f.feed; $('t_plunge').value = f.plunge; $('t_stepdown').value = f.stepdown; $('t_rpm').value = f.rpm;
+  $('t_delete').hidden = !t;
+  $('t_error').textContent = '';
+  toolTypeChanged();
+  $('toolDialog').showModal();
+}
+function toolTypeChanged() {
+  const type = $('t_type').value;
+  const tapered = type === 'vbit' || type === 'taperedball';
+  document.querySelectorAll('#toolForm .tapered').forEach((el) => { el.hidden = !tapered; });
+  $('t_diaLabel').textContent = tapered ? 'Max cutting diameter (mm)' : 'Cutting diameter (mm)';
+  $('t_help').textContent = {
+    flat: 'Square-ended bit. Good for roughing.',
+    ball: 'Round-ended bit. The standard choice for relief finishing.',
+    vbit: 'Pointed bit. Tip diameter is the flat at the point (0 for sharp). Angle is the full included angle, e.g. 30° or 60°.',
+    taperedball: 'Cone with a ball tip, the best bit for fine relief detail. Tip diameter is twice the tip radius (a "0.25 mm tip radius" bit is 0.5 mm). Angle is the full included angle (a "5° per side" bit is 10°).',
+  }[type];
+}
+async function saveToolFromDialog(e) {
+  e.preventDefault();
+  const type = $('t_type').value;
+  const tapered = type === 'vbit' || type === 'taperedball';
+  const t = {
+    id: editingTool?.id || `custom-${Date.now().toString(36)}`,
+    custom: true,
+    name: $('t_name').value.trim(),
+    type,
+    diameter: num('t_diameter'),
+    fluteLength: num('t_flute'),
+    rpm: num('t_rpm'),
+  };
+  if (tapered) { t.tipDiameter = num('t_tip'); t.angle = num('t_angle'); }
+  const f = [num('t_feed'), num('t_plunge'), num('t_stepdown')];
+  t.feeds = { beech: f, walnut: f, soft: f };
+  const errs = validateTool(t);
+  if (errs.length) { $('t_error').textContent = errs.join(' '); return; }
+  const list = customTools().filter((x) => x.id !== t.id).concat(t);
+  try {
+    await saveCustomTools(list);
+    $('toolDialog').close();
+    refreshToolSelects();
+    describeOps();
+  } catch (err) {
+    $('t_error').textContent = `Could not save: ${err.message}`;
+  }
+}
+async function deleteTool() {
+  if (!editingTool) return;
+  if (!confirm(`Delete "${editingTool.name}" from the bit library?`)) return;
+  try {
+    await saveCustomTools(customTools().filter((x) => x.id !== editingTool.id));
+    $('toolDialog').close();
+    refreshToolSelects();
+    describeOps();
+  } catch (err) {
+    $('t_error').textContent = `Could not delete: ${err.message}`;
+  }
+}
+
+// ------------------------------------------------------------------ toolpaths
+function buildOps() {
+  const ops = [];
+  const base = safeName(state.imageName);
+  const rough = $('roughOn').checked;
+  if (rough) {
+    const t = toolById($('roughTool').value);
+    ops.push({
+      kind: 'rough', label: 'Roughing', file: `${base}-1-roughing.cnc`, tool: t, toolName: t.name, toolDesc: describeTool(t),
+      stepover: t.diameter * num('roughStepPct') / 100, stepdown: num('roughStepdown'), allowance: num('roughAllow'),
+      direction: 'x', feed: num('roughFeed'), plunge: num('roughPlunge'), rpm: num('roughRpm'),
+    });
+  }
+  if ($('finishOn').checked) {
+    const t = toolById($('finishTool').value);
+    ops.push({
+      kind: 'finish', label: 'Finishing', file: `${base}-${rough ? 2 : 1}-finishing.cnc`, tool: t, toolName: t.name, toolDesc: describeTool(t),
+      stepover: num('finishStep'), direction: $('finishDir').value, layered: !rough, stepdown: num('finishStepdown'),
+      roughAllowance: rough ? num('roughAllow') + num('roughStepdown') : 0,
+      feed: num('finishFeed'), plunge: num('finishPlunge'), rpm: num('finishRpm'),
+    });
+  }
+  return ops;
+}
+
+function jobSettings() {
+  return {
+    origin: $('origin').value, edges: $('edges').value, topOffset: num('topOffset'), safeZ: num('safeZ'),
+    endZ: num('endZ'), jog: num('jog'), spindleMode: $('spindleMode').value, dwell: num('dwell'),
+    clearance: 1, tol: 0.005,
+  };
+}
+
+function validateJob(ops, job) {
+  const errs = [];
+  for (const op of ops) {
+    if (!op.tool) errs.push(`${op.label}: pick a bit.`);
+    for (const k of ['feed', 'plunge', 'rpm', 'stepover']) if (!(op[k] > 0)) errs.push(`${op.label}: ${k} must be above 0.`);
+    if (op.kind === 'rough' && !(op.stepdown > 0)) errs.push('Roughing: stepdown must be above 0.');
+    if (op.kind === 'finish' && op.layered && !(op.stepdown > 0)) errs.push('Finishing: stepdown must be above 0.');
+    if (op.rpm < 8000 || op.rpm > 18000) errs.push(`${op.label}: the 200W spindle runs 8,000–18,000 rpm.`);
+  }
+  if (!(job.safeZ > 0)) errs.push('Safe height must be above the stock.');
+  return errs;
+}
+
+async function generate() {
+  if (!state.relief) return;
+  const ops = buildOps();
+  const job = jobSettings();
+  const errs = validateJob(ops, job);
+  if (errs.length) { $('results').innerHTML = ''; const p = document.createElement('p'); p.className = 'error'; p.textContent = errs.join(' '); $('results').appendChild(p); return; }
+  $('generate').disabled = true;
+  setStatus('Generating toolpaths…');
+  if (state.view === 'sim') setView('relief');
+  const thumbnail = viewer.snapshot(240);
+  try {
+    const t0 = performance.now();
+    const r = await call('toolpaths', { ops, job, thumbnail, title: state.imageName, version: state.version }, [], (v, label) =>
+      showProgress(v, label ? `${label}…` : 'Working…'));
+    state.toolpaths = r;
+    renderResults(r, performance.now() - t0);
+    document.querySelector('[data-view="sim"]').disabled = false;
+    $('showPaths').disabled = false;
+    setView('sim');
+    setStatus('Toolpaths ready');
+  } catch (err) {
+    setStatus(`Toolpaths failed: ${err.message}`, true);
+    $('results').innerHTML = '';
+  } finally {
+    showProgress(null);
+    $('generate').disabled = false;
+  }
+}
+
+function renderResults(r, ms) {
+  const box = $('results');
+  box.innerHTML = '';
+  const total = r.ops.reduce((s, o) => s + o.seconds, 0);
+  const sum = document.createElement('p');
+  sum.className = 'summary';
+  sum.textContent = `Estimated machine time ${fmtTime(total)} (feeds only, the Artisan's accelerations add some). Built in ${fmt(ms / 1000, 1)} s.`;
+  box.appendChild(sum);
+  r.ops.forEach((op, k) => {
+    const div = document.createElement('div');
+    div.className = 'result';
+    const h = document.createElement('h3');
+    h.textContent = `${k + 1}. ${op.label}`;
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = `${fmtTime(op.seconds)} · ${fmtBytes(op.bytes)} · stepover ${fmt(op.stepoverActual, 3)} mm` +
+      (op.layers > 1 ? ` · ${op.layers} layers` : '');
+    div.append(h, meta);
+    for (const w of op.warnings) {
+      const p = document.createElement('p');
+      p.className = 'warn';
+      p.textContent = w;
+      div.appendChild(p);
+    }
+    const btns = document.createElement('div');
+    btns.className = 'btns';
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'primary';
+    b.textContent = `Download ${op.file}`;
+    b.onclick = () => download(op.gcode, op.file, 'text/plain');
+    btns.appendChild(b);
+    div.appendChild(btns);
+    box.appendChild(div);
+  });
+  if (r.ops.length > 1) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'wide';
+    b.textContent = 'Download all as ZIP';
+    b.onclick = downloadZip;
+    box.appendChild(b);
+  }
+  const p = document.createElement('p');
+  p.className = 'hint';
+  p.textContent = 'Run the files in order. Each starts with the spindle off at safe height: change the bit, re-zero Z on the top of the stock (keep the same XY zero), then start the next file.';
+  box.appendChild(p);
+}
+
+async function downloadZip() {
+  const ops = state.toolpaths?.ops || [];
+  const readme = [
+    `Relief Carve ${state.version} – ${state.imageName}`,
+    `Relief ${fmt((state.relief.nx - 1) * state.relief.res)} x ${fmt((state.relief.ny - 1) * state.relief.res)} mm, ${state.relief.depth} mm deep.`,
+    `XY zero: ${$('origin').value}. Z zero: top of the stock.`,
+    '',
+    ...ops.map((o, k) => `${k + 1}. ${o.file} – ${o.label}, ${fmtTime(o.seconds)}`),
+    '',
+    'Change the bit between files and re-zero Z each time.',
+  ].join('\n');
+  try {
+    const r = await call('zip', { readme });
+    download(r.bytes, `${safeName(state.imageName)}-artisan.zip`, 'application/zip');
+  } catch (err) {
+    setStatus(`ZIP failed: ${err.message}`, true);
+  }
+}
+
+// ------------------------------------------------------------------ downloads (Fusion tab)
+async function downloadSTL() {
+  setStatus('Building STL…');
+  try {
+    const r = await call('stl', { base: num('stlBase') || 0, step: Number($('stlStep').value) || 1 });
+    download(r.bytes, `${safeName(state.imageName)}-relief.stl`, 'model/stl');
+    setStatus('STL downloaded');
+  } catch (err) { setStatus(`STL failed: ${err.message}`, true); }
+}
+async function downloadPNG() {
+  try {
+    const r = await call('png');
+    download(r.bytes, `${safeName(state.imageName)}-heightmap-16bit.png`, 'image/png');
+  } catch (err) { setStatus(`PNG failed: ${err.message}`, true); }
+}
+
+// ------------------------------------------------------------------ wiring
+function bindRange(id, unit = '', digits = 2) {
+  const el = $(id), out = $(`o_${id}`);
+  const show = () => { out.textContent = `${Number(el.value).toFixed(digits)}${unit}`; };
+  el.addEventListener('input', () => { show(); scheduleRelief(); saveSettings(); });
+  show();
+  return show;
+}
+
+async function init() {
+  // material list
+  for (const m of MATERIALS) {
+    const o = document.createElement('option');
+    o.value = m.id; o.textContent = m.name;
+    $('material').appendChild(o);
+  }
+  await loadCustomTools();
+  refreshToolSelects();
+  $('roughTool').value = 'sm-flat-3.175';
+  $('finishTool').value = 'sm-ball-3.175';
+  applyFeeds('rough');
+  applyFeeds('finish');
+  await loadSettings();
+  refreshToolSelects();
+  applyTheme();
+
+  try {
+    const h = await (await fetch('api/health')).json();
+    state.version = h.version; state.depthAvailable = !!h.depth;
+    $('version').textContent = `v${h.version}`;
+  } catch { state.depthAvailable = false; }
+  updateAiStatus();
+
+  const shows = [
+    bindRange('depthMm', ' mm', 1), bindRange('background', '', 2), bindRange('gamma', '', 2),
+    bindRange('smoothMm', ' mm', 2), bindRange('sharpen', '', 2), bindRange('photoDetail', '', 2),
+    bindRange('frameMm', ' mm', 1),
+  ];
+  shows.forEach((s) => s());
+  for (const id of ['invert', 'useAlpha']) $(id).addEventListener('change', () => { scheduleRelief(); saveSettings(); });
+  $('widthMm').addEventListener('change', () => { syncSize('widthMm'); scheduleRelief(true); saveSettings(); });
+  $('heightMm').addEventListener('change', () => { syncSize('heightMm'); scheduleRelief(true); saveSettings(); });
+  $('lockAspect').addEventListener('change', () => { syncSize('widthMm'); scheduleRelief(true); saveSettings(); });
+  $('res').addEventListener('change', () => { updateGridInfo(); describeOps(); scheduleRelief(); saveSettings(); });
+  $('stlStep').addEventListener('change', updateStlInfo);
+  $('topOffset').addEventListener('change', () => { invalidateToolpaths(); refreshView(); });
+
+  // image input
+  const drop = $('drop');
+  $('file').addEventListener('change', (e) => loadImage(e.target.files[0]));
+  drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } });
+  ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, () => drop.classList.remove('over')));
+  drop.addEventListener('drop', (e) => { e.preventDefault(); loadImage(e.dataTransfer.files[0]); });
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => { e.preventDefault(); if (e.dataTransfer.files[0]) loadImage(e.dataTransfer.files[0]); });
+  window.addEventListener('paste', (e) => {
+    const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith('image/'));
+    if (item) loadImage(item.getAsFile());
+  });
+
+  document.querySelectorAll('[data-source]').forEach((b) => b.addEventListener('click', () => setSource(b.dataset.source)));
+  $('runAi').addEventListener('click', runDepth);
+  $('aiSize').addEventListener('change', () => { updateAiStatus(); saveSettings(); });
+
+  // viewer controls
+  document.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => { if (!b.disabled) setView(b.dataset.view); }));
+  $('showPaths').addEventListener('change', () => refreshView());
+  $('light').addEventListener('input', () => viewer.setLight(num('light')));
+  document.querySelectorAll('[data-color]').forEach((b) => b.addEventListener('click', () => viewer.setColor(b.dataset.color)));
+  $('topView').addEventListener('click', () => viewer.topView());
+  $('resetView').addEventListener('click', () => viewer.frame());
+  $('theme').addEventListener('change', () => { applyTheme(); saveSettings(); });
+
+  // tabs
+  document.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => {
+    document.querySelectorAll('[data-tab]').forEach((x) => x.setAttribute('aria-selected', x === b));
+    $('tab-fusion').hidden = b.dataset.tab !== 'fusion';
+    $('tab-artisan').hidden = b.dataset.tab !== 'artisan';
+  }));
+
+  // Fusion downloads
+  $('dlStl').addEventListener('click', downloadSTL);
+  $('dlPng').addEventListener('click', downloadPNG);
+
+  // Artisan job inputs
+  $('material').addEventListener('change', () => { applyFeeds('rough'); applyFeeds('finish'); saveSettings(); });
+  $('roughTool').addEventListener('change', () => { applyFeeds('rough'); saveSettings(); });
+  $('finishTool').addEventListener('change', () => { applyFeeds('finish'); saveSettings(); });
+  for (const id of ['roughOn', 'finishOn']) $(id).addEventListener('change', () => { describeOps(); saveSettings(); });
+  document.querySelectorAll('#tab-artisan input, #tab-artisan select').forEach((el) => {
+    el.addEventListener('change', () => { describeOps(); saveSettings(); });
+  });
+  $('finishStep').addEventListener('input', describeOps);
+  $('generate').addEventListener('click', generate);
+
+  // bit dialog
+  $('addTool').addEventListener('click', () => openToolDialog(null));
+  $('t_type').addEventListener('change', toolTypeChanged);
+  $('toolForm').addEventListener('submit', saveToolFromDialog);
+  $('t_cancel').addEventListener('click', () => $('toolDialog').close());
+  $('t_delete').addEventListener('click', deleteTool);
+
+  updateGridInfo();
+  describeOps();
+  setSource('gray');
+  void TYPE_LABELS;
+}
+
+init();

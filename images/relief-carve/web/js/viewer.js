@@ -1,0 +1,159 @@
+// 3D preview: relief surface, simulated cut and toolpath lines (Z up, mm).
+import * as THREE from 'three';
+import { OrbitControls } from '../vendor/OrbitControls.js';
+
+const MAX_SIDE = 700;        // preview mesh resolution (long side, vertices)
+const MAX_LINE_VERTS = 2e6;
+
+export class Viewer {
+  constructor(container) {
+    this.el = container;
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+    container.appendChild(this.renderer.domElement);
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(35, 1, 0.5, 5000);
+    this.camera.up.set(0, 0, 1);
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.12;
+    this.scene.add(new THREE.HemisphereLight(0xfff6ea, 0x5a4a3a, 0.9));
+    this.sun = new THREE.DirectionalLight(0xffffff, 2.1);
+    this.scene.add(this.sun, this.sun.target);
+    this.material = new THREE.MeshStandardMaterial({ color: 0xd2ad7f, roughness: 0.82, metalness: 0 });
+    this.mesh = null;
+    this.lines = null;
+    this.size = [100, 100];
+    this.lightAngle = 135;
+    this.exaggerate = 1;
+    new ResizeObserver(() => this.resize()).observe(container);
+    this.resize();
+    const loop = () => {
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+      this.raf = requestAnimationFrame(loop);
+    };
+    loop();
+  }
+
+  resize() {
+    const w = this.el.clientWidth || 1, h = this.el.clientHeight || 1;
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+  }
+
+  setBackground(dark) {
+    this.scene.background = new THREE.Color(dark ? 0x17191d : 0xeceae6);
+  }
+
+  setLight(angleDeg) {
+    this.lightAngle = angleDeg;
+    const [W, H] = this.size, r = Math.max(W, H);
+    const a = (angleDeg * Math.PI) / 180;
+    this.sun.position.set(W / 2 + Math.cos(a) * r, H / 2 + Math.sin(a) * r, r * 0.9);
+    this.sun.target.position.set(W / 2, H / 2, 0);
+  }
+
+  setColor(hex) { this.material.color.set(hex); }
+
+  // grid: Float32 heights in mm (row 0 = top/max Y), spacing res. zOffset is added.
+  showSurface(grid, nx, ny, res, zOffset = 0, frame = false) {
+    const step = Math.max(1, Math.ceil(Math.max(nx, ny) / MAX_SIDE));
+    const xs = [], ys = [];
+    for (let i = 0; i < nx; i += step) xs.push(i);
+    if (xs[xs.length - 1] !== nx - 1) xs.push(nx - 1);
+    for (let j = 0; j < ny; j += step) ys.push(j);
+    if (ys[ys.length - 1] !== ny - 1) ys.push(ny - 1);
+    const mx = xs.length, my = ys.length;
+    const W = (nx - 1) * res, H = (ny - 1) * res;
+    const pos = new Float32Array(mx * my * 3);
+    let o = 0;
+    for (let b = 0; b < my; b++) for (let a = 0; a < mx; a++) {
+      pos[o++] = xs[a] * res;
+      pos[o++] = H - ys[b] * res;
+      pos[o++] = (grid[ys[b] * nx + xs[a]] + zOffset) * this.exaggerate;
+    }
+    const idx = new Uint32Array((mx - 1) * (my - 1) * 6);
+    o = 0;
+    for (let b = 0; b < my - 1; b++) for (let a = 0; a < mx - 1; a++) {
+      const p = b * mx + a;
+      idx[o++] = p + mx; idx[o++] = p + mx + 1; idx[o++] = p + 1;
+      idx[o++] = p + mx; idx[o++] = p + 1; idx[o++] = p;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    geo.computeVertexNormals();
+    if (this.mesh) { this.scene.remove(this.mesh); this.mesh.geometry.dispose(); }
+    this.mesh = new THREE.Mesh(geo, this.material);
+    this.scene.add(this.mesh);
+    const changed = Math.abs(this.size[0] - W) > 1e-6 || Math.abs(this.size[1] - H) > 1e-6;
+    this.size = [W, H];
+    this.setLight(this.lightAngle);
+    if (frame || changed || !this.framed) this.frame();
+  }
+
+  // moves: Float64 [type,x,y,z,...] in relief XY. Cuts in blue, rapids in faint red.
+  showToolpaths(opsMoves) {
+    this.clearToolpaths();
+    if (!opsMoves?.length) return;
+    let segs = 0;
+    for (const m of opsMoves) segs += m.length / 4;
+    const stride = Math.max(1, Math.ceil((segs * 2) / MAX_LINE_VERTS));
+    const group = new THREE.Group();
+    const colors = [0x2f7de1, 0x1aa37a, 0x9c5de0];
+    opsMoves.forEach((moves, k) => {
+      const cut = [], rap = [];
+      let px = NaN, py = NaN, pz = NaN, n = 0;
+      for (let q = 0; q < moves.length; q += 4) {
+        const t = moves[q], x = moves[q + 1], y = moves[q + 2], z = moves[q + 3];
+        if (Number.isNaN(x)) { pz = z; continue; }
+        if (!Number.isNaN(px) && (t === 0 || n++ % stride === 0)) {
+          const arr = t === 0 ? rap : cut;
+          arr.push(px, py, pz * this.exaggerate + 0.02, x, y, z * this.exaggerate + 0.02);
+        }
+        px = x; py = y; pz = z;
+      }
+      const mk = (arr, color, opacity) => {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
+        return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
+      };
+      group.add(mk(cut, colors[k % colors.length], 0.85), mk(rap, 0xe0453a, 0.35));
+    });
+    this.lines = group;
+    this.scene.add(group);
+  }
+
+  clearToolpaths() {
+    if (!this.lines) return;
+    this.scene.remove(this.lines);
+    this.lines.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); });
+    this.lines = null;
+  }
+
+  frame() {
+    const [W, H] = this.size, r = Math.max(W, H);
+    this.controls.target.set(W / 2, H / 2, 0);
+    this.camera.position.set(W / 2, H / 2 - r * 1.3, r * 1.45);
+    this.camera.near = r / 200; this.camera.far = r * 20;
+    this.camera.updateProjectionMatrix();
+    this.framed = true;
+  }
+
+  topView() {
+    const [W, H] = this.size, r = Math.max(W, H);
+    this.controls.target.set(W / 2, H / 2, 0);
+    this.camera.position.set(W / 2, H / 2 - 0.001, r * 2.1);
+  }
+
+  snapshot(maxSide = 360) {
+    const c = this.renderer.domElement;
+    const s = Math.min(1, maxSide / Math.max(c.width, c.height));
+    const out = document.createElement('canvas');
+    out.width = Math.round(c.width * s); out.height = Math.round(c.height * s);
+    out.getContext('2d').drawImage(c, 0, 0, out.width, out.height);
+    return out.toDataURL('image/png');
+  }
+}
