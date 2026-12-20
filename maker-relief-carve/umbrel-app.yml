@@ -1,10 +1,10 @@
 manifestVersion: 1
 id: maker-relief-carve
 name: Relief Carve
-tagline: Turn any image into a CNC relief for Fusion 360 or the Snapmaker Artisan
+tagline: Turn any image into a relief to CNC carve or 3D print
 icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/icon.svg
 category: files
-version: "1.0.0"
+version: "1.1.0"
 port: 8733
 description: >-
   Relief Carve turns a photo, logo or drawing into a high-resolution 3D relief for CNC
@@ -21,6 +21,12 @@ description: >-
   bits, which are saved on your Umbrel. A simulated cut shows what each bit will leave.
 
 
+  Or 3D print it: a solid relief, a backlit lithophane, or a two-color split for the
+  Artisan's dual extruder (two aligned STLs plus a 3MF with both parts). Outlines can be
+  a rectangle, circle, oval or the image's own outline, with an optional hanging hole, and
+  meshes are simplified adaptively so detail stays sharp while files stay small.
+
+
   The AI depth model (Depth Anything V2 Small, Apache-2.0) runs on your Umbrel's CPU.
   Everything else runs in your browser, and every library is bundled, so it works with
   no internet access.
@@ -33,9 +39,11 @@ support: https://github.com/TechCipherNinja/stlTexturizer/issues
 gallery:
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-1.jpg
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-2.jpg
+  - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-3.jpg
 releaseNotes: >-
-  First release: brightness and AI depth reliefs, STL and 16-bit PNG export, and
-  roughing + finishing G-code for the Snapmaker Artisan with a custom bit library.
+  New 3D print tab: relief prints, lithophanes and two-color splits for dual extrusion,
+  with rectangle, circle, oval or image-outline shapes, an optional hanging hole, and
+  watertight, adaptively simplified STL and 3MF files.
 dependencies: []
 path: ""
 defaultUsername: ""

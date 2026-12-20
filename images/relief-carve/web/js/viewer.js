@@ -58,7 +58,8 @@ export class Viewer {
   setColor(hex) { this.material.color.set(hex); }
 
   // grid: Float32 heights in mm (row 0 = top/max Y), spacing res. zOffset is added.
-  showSurface(grid, nx, ny, res, zOffset = 0, frame = false) {
+  // split: { z, a, b } colours vertices below/above z (two-colour print preview)
+  showSurface(grid, nx, ny, res, zOffset = 0, frame = false, split = null) {
     const step = Math.max(1, Math.ceil(Math.max(nx, ny) / MAX_SIDE));
     const xs = [], ys = [];
     for (let i = 0; i < nx; i += step) xs.push(i);
@@ -68,25 +69,41 @@ export class Viewer {
     const mx = xs.length, my = ys.length;
     const W = (nx - 1) * res, H = (ny - 1) * res;
     const pos = new Float32Array(mx * my * 3);
+    let holes = null; // vertices outside the printed outline
     let o = 0;
     for (let b = 0; b < my; b++) for (let a = 0; a < mx; a++) {
       pos[o++] = xs[a] * res;
       pos[o++] = H - ys[b] * res;
-      pos[o++] = (grid[ys[b] * nx + xs[a]] + zOffset) * this.exaggerate;
+      const g = grid[ys[b] * nx + xs[a]];
+      pos[o++] = Number.isNaN(g) ? 0 : (g + zOffset) * this.exaggerate;
+      if (Number.isNaN(g)) { holes = holes || new Uint8Array(mx * my); holes[b * mx + a] = 1; }
     }
     const idx = new Uint32Array((mx - 1) * (my - 1) * 6);
     o = 0;
     for (let b = 0; b < my - 1; b++) for (let a = 0; a < mx - 1; a++) {
       const p = b * mx + a;
+      if (holes && (holes[p] || holes[p + 1] || holes[p + mx] || holes[p + mx + 1])) continue;
       idx[o++] = p + mx; idx[o++] = p + mx + 1; idx[o++] = p + 1;
       idx[o++] = p + mx; idx[o++] = p + 1; idx[o++] = p;
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    geo.setIndex(new THREE.BufferAttribute(o < idx.length ? idx.slice(0, o) : idx, 1));
     geo.computeVertexNormals();
+    let material = this.material;
+    if (split) {
+      const ca = new THREE.Color(split.a), cb = new THREE.Color(split.b);
+      const col = new Float32Array(mx * my * 3);
+      for (let k = 0; k < mx * my; k++) {
+        const c = pos[k * 3 + 2] > split.z * this.exaggerate + 1e-4 ? cb : ca;
+        col[k * 3] = c.r; col[k * 3 + 1] = c.g; col[k * 3 + 2] = c.b;
+      }
+      geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      if (!this.splitMaterial) this.splitMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7, metalness: 0 });
+      material = this.splitMaterial;
+    }
     if (this.mesh) { this.scene.remove(this.mesh); this.mesh.geometry.dispose(); }
-    this.mesh = new THREE.Mesh(geo, this.material);
+    this.mesh = new THREE.Mesh(geo, material);
     this.scene.add(this.mesh);
     const changed = Math.abs(this.size[0] - W) > 1e-6 || Math.abs(this.size[1] - H) > 1e-6;
     this.size = [W, H];

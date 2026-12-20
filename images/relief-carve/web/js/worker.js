@@ -2,10 +2,14 @@
 import { buildRelief, resample } from './relief.js';
 import { planOperation, moveStats, originOffset, simulate, writeGcode, toolReach } from './toolpath.js';
 import { reliefSTL, grayPNG } from './export.js';
+import { buildSolid, makeMask, meshSTL, mesh3MF } from './printmesh.js';
+import { buildRelief as buildHeights } from './relief.js';
 import { zipSync, strToU8 } from '../vendor/fflate.mjs';
 
 let relief = null; // { H, nx, ny, res, depth }
 let lastOps = null;
+let lastSrc = null;   // { gray, alpha } on the relief grid
+let printBodies = null;
 
 const post = (msg, transfer) => self.postMessage(msg, transfer || []);
 
@@ -17,6 +21,8 @@ self.onmessage = async (e) => {
     if (m.type === 'stl') return doSTL(m);
     if (m.type === 'png') return doPNG(m);
     if (m.type === 'zip') return doZip(m);
+    if (m.type === 'print') return doPrint(m);
+    if (m.type === 'printfile') return doPrintFile(m);
   } catch (err) {
     post({ type: 'error', id: m.id, message: err?.message || String(err) });
   }
@@ -28,7 +34,9 @@ function doRelief(m) {
   if (m.depth) src.depth = resample(m.depth, m.dw, m.dh, nx, ny);
   const H = buildRelief(src, nx, ny, res, opt);
   relief = { H, nx, ny, res, depth: opt.depthMm };
+  lastSrc = { gray: m.gray, alpha: m.alpha };
   lastOps = null;
+  printBodies = null;
   const copy = H.slice();
   post({ type: 'relief', id: m.id, H: copy, nx, ny, res }, [copy.buffer]);
 }
@@ -99,5 +107,114 @@ function doZip(m) {
   for (const op of lastOps) files[op.file] = strToU8(op.gcode);
   if (m.readme) files['README.txt'] = strToU8(m.readme);
   const bytes = zipSync(files, { level: 6 });
+  post({ type: 'file', id: m.id, bytes }, [bytes.buffer]);
+}
+
+// ---------------------------------------------------------------- 3D printing
+
+// Distance (mm) from each solid cell to the nearest non-solid cell or grid edge.
+function edgeDistance(mask, nx, ny, res) {
+  const INF = 1e9, d = new Float32Array(nx * ny);
+  for (let k = 0; k < d.length; k++) d[k] = mask[k] ? INF : 0;
+  const a = 1, b = Math.SQRT2;
+  const at = (i, j) => (i < 0 || j < 0 || i >= nx || j >= ny ? 0 : d[j * nx + i]);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const k = j * nx + i;
+    if (!d[k]) continue;
+    d[k] = Math.min(d[k], at(i - 1, j) + a, at(i, j - 1) + a, at(i - 1, j - 1) + b, at(i + 1, j - 1) + b);
+  }
+  for (let j = ny - 1; j >= 0; j--) for (let i = nx - 1; i >= 0; i--) {
+    const k = j * nx + i;
+    if (!d[k]) continue;
+    d[k] = Math.min(d[k], at(i + 1, j) + a, at(i, j + 1) + a, at(i + 1, j + 1) + b, at(i - 1, j + 1) + b);
+  }
+  for (let k = 0; k < d.length; k++) d[k] *= res;
+  return d;
+}
+
+function doPrint(m) {
+  if (!relief) throw new Error('Build the relief first.');
+  const { H, nx, ny, res, depth } = relief;
+  const p = m.params;
+  const progress = (v, label) => post({ type: 'progress', id: m.id, value: v, label });
+  const hole = p.hole ? { d: p.hole.d, margin: p.hole.margin } : null;
+  const mask = makeMask(nx, ny, res, p.shape, lastSrc?.alpha, hole);
+  const bodies = [];
+  let preview, previewSplit = null, litho = null, colorChangeZ = null;
+
+  if (p.mode === 'litho') {
+    const L = p.litho;
+    const span = Math.max(0.1, L.max - L.min);
+    const h = buildHeights({ gray: lastSrc.gray }, nx, ny, res, {
+      source: 'gray', invert: true, background: 0, useAlpha: false, smoothMm: L.smooth,
+      photoDetail: 0, sharpen: 0, gamma: L.gamma, depthMm: span, frameMm: 0,
+    });
+    const top = new Float32Array(nx * ny);
+    for (let k = 0; k < top.length; k++) top[k] = L.min + h[k];
+    if (L.frameW > 0) {
+      const dist = edgeDistance(mask, nx, ny, res);
+      for (let k = 0; k < top.length; k++) if (mask[k] && dist[k] <= L.frameW) top[k] = Math.max(top[k], L.frameT);
+    }
+    progress(0.2, 'Meshing the lithophane');
+    bodies.push({ name: 'Lithophane', mesh: buildSolid({ top, zBottom: 0, nx, ny, res, mask, tol: p.tol, mirror: L.mirror }) });
+    preview = top;
+    // backlit look: light falls off roughly exponentially with thickness
+    const step = Math.max(1, Math.ceil(Math.max(nx, ny) / 480));
+    const w = Math.ceil(nx / step), hgt = Math.ceil(ny / step);
+    const img = new Uint8ClampedArray(w * hgt * 4);
+    const kAtt = 1.6;
+    for (let y = 0; y < hgt; y++) for (let x = 0; x < w; x++) {
+      const sx = L.mirror ? nx - 1 - Math.min(nx - 1, x * step) : Math.min(nx - 1, x * step);
+      const k = Math.min(ny - 1, y * step) * nx + sx;
+      const o = (y * w + x) * 4;
+      if (!mask[k]) { img[o + 3] = 0; continue; }
+      const t = Math.exp(-kAtt * (top[k] - L.min));
+      img[o] = 255 * t; img[o + 1] = 236 * t; img[o + 2] = 200 * t; img[o + 3] = 255;
+    }
+    litho = { img, w, h: hgt };
+  } else if (p.mode === 'twocolor') {
+    const s = Math.min(depth - 0.05, Math.max(0.05, p.split));
+    const lowerTop = new Float32Array(nx * ny);
+    const upperTop = new Float32Array(nx * ny);
+    const upperMask = new Uint8Array(nx * ny);
+    let upperCount = 0;
+    for (let k = 0; k < H.length; k++) {
+      lowerTop[k] = p.base + Math.min(H[k], s);
+      upperTop[k] = p.base + H[k];
+      if (mask[k] && H[k] > s + 0.02) { upperMask[k] = 1; upperCount++; }
+    }
+    progress(0.15, 'Meshing the base color');
+    bodies.push({ name: 'Base color', mesh: buildSolid({ top: lowerTop, zBottom: 0, nx, ny, res, mask, tol: p.tol }) });
+    if (!upperCount) throw new Error('Nothing is above the split height; lower it.');
+    progress(0.6, 'Meshing the top color');
+    bodies.push({ name: 'Top color', mesh: buildSolid({ top: upperTop, zBottom: p.base + s, nx, ny, res, mask: upperMask, tol: p.tol }) });
+    preview = upperTop;
+    previewSplit = p.base + s;
+    colorChangeZ = p.base + s;
+  } else {
+    const top = new Float32Array(nx * ny);
+    for (let k = 0; k < top.length; k++) top[k] = p.base + H[k];
+    progress(0.2, 'Meshing the relief');
+    bodies.push({ name: 'Relief', mesh: buildSolid({ top, zBottom: 0, nx, ny, res, mask, tol: p.tol }) });
+    preview = top;
+  }
+  printBodies = bodies;
+  const out = preview.slice();
+  // cut-away areas are left out of the preview mesh
+  for (let k = 0; k < out.length; k++) if (!mask[k]) out[k] = NaN;
+  const transfer = [out.buffer];
+  if (litho) transfer.push(litho.img.buffer);
+  post({
+    type: 'print', id: m.id, preview: out, previewSplit, litho, colorChangeZ,
+    bodies: bodies.map((b) => ({ name: b.name, ...b.mesh.stats, stlBytes: 84 + 50 * b.mesh.stats.triangles })),
+    size: [(nx - 1) * res, (ny - 1) * res, out.reduce((a, v) => (v > a ? v : a), 0)],
+  }, transfer);
+}
+
+function doPrintFile(m) {
+  if (!printBodies) throw new Error('Build the print model first.');
+  let bytes;
+  if (m.kind === '3mf') bytes = mesh3MF(printBodies, m.title || 'Relief Carve', strToU8, zipSync);
+  else bytes = meshSTL(printBodies[m.body].mesh, printBodies[m.body].name);
   post({ type: 'file', id: m.id, bytes }, [bytes.buffer]);
 }

@@ -26,6 +26,8 @@ const state = {
   relief: null,      // { H, nx, ny, res, depth }
   toolpaths: null,   // { ops, sim, simNx, simNy }
   view: 'relief',
+  pmode: 'relief',   // 3D print mode: relief | litho | twocolor
+  print: null,       // last built print model (stats + preview)
 };
 
 // ------------------------------------------------------------------ worker
@@ -83,6 +85,8 @@ const PERSIST = [
   'edges', 'roughOn', 'roughTool', 'roughStepPct', 'roughStepdown', 'roughAllow', 'roughFeed',
   'roughPlunge', 'roughRpm', 'finishOn', 'finishTool', 'finishStep', 'finishDir', 'finishStepdown',
   'finishFeed', 'finishPlunge', 'finishRpm', 'jog', 'endZ', 'spindleMode', 'dwell', 'theme', 'lockAspect',
+  'pShape', 'pTol', 'pHole', 'pHoleD', 'pHoleM', 'pBase', 'lMin', 'lMax', 'lFrameW', 'lFrameT', 'lGamma',
+  'lSmooth', 'lMirror', 'pBase2', 'pSplit', 'pColA', 'pColB',
 ];
 let saveTimer = 0;
 function collectSettings() {
@@ -92,9 +96,11 @@ function collectSettings() {
     if (!el) continue;
     s[id] = el.type === 'checkbox' ? el.checked : el.value;
   }
+  s.pMode = state.pmode;
   return s;
 }
 function applySettings(s) {
+  if (s.pMode) state.pmode = s.pMode;
   for (const id of PERSIST) {
     if (!(id in s)) continue;
     const el = $(id);
@@ -135,6 +141,13 @@ function refreshView(frame = false) {
   if (!r) return;
   const W = (r.nx - 1) * r.res, Hh = (r.ny - 1) * r.res;
   const zTop = r.depth + num('topOffset');
+  if (state.view === 'print' && state.print) {
+    const pr = state.print;
+    const split = pr.previewSplit != null ? { z: pr.previewSplit, a: $('pColA').value, b: $('pColB').value } : null;
+    viewer.showSurface(pr.preview, r.nx, r.ny, r.res, 0, frame, split);
+    viewer.clearToolpaths();
+    return;
+  }
   if (state.view === 'sim' && state.toolpaths) {
     const t = state.toolpaths;
     viewer.showSurface(t.sim, t.simNx, t.simNy, W / (t.simNx - 1), zTop, frame);
@@ -337,6 +350,9 @@ async function buildRelief(frame) {
     const r = await call('relief', payload, transfer);
     state.relief = { H: r.H, nx: r.nx, ny: r.ny, res: r.res, depth: payload.opt.depthMm };
     invalidateToolpaths();
+    invalidatePrint();
+    $('buildPrint').disabled = false;
+    updateSplitLabel();
     refreshView(frame);
     $('dlStl').disabled = $('dlPng').disabled = false;
     $('generate').disabled = !(($('roughOn').checked) || $('finishOn').checked);
@@ -700,6 +716,178 @@ async function downloadPNG() {
   } catch (err) { setStatus(`PNG failed: ${err.message}`, true); }
 }
 
+// ------------------------------------------------------------------ 3D printing
+const PRINT_HINTS = {
+  relief: 'A solid relief with a flat back. With no bit in the way, a print keeps detail down to the nozzle width.',
+  litho: 'A thin panel that shows the picture when light shines through it: dark areas are thick, bright areas thin.',
+  twocolor: 'Two matching bodies, one per color: the base below the split line and the raised parts above it.',
+};
+const PRINT_TIPS = {
+  relief: [
+    'Easiest: print face-up. Smoothest: stand it on edge with a brim, so gentle slopes don\u2019t show contour steps.',
+    'Use 0.08\u20130.12 mm layers. A 0.4 mm nozzle resolves about 0.4 mm detail; a 0.2 mm nozzle goes finer.',
+    'Face-up: give it 4\u20135 top layers, and keep ironing off, since it flattens fine detail.',
+  ],
+  litho: [
+    'Print it standing upright with a brim, in white PLA, at 100% infill and 0.1 mm layers.',
+    'Slow the outer walls (about 30 mm/s); thickness differences are the picture.',
+    'Light it from behind with an even, diffuse source a few centimetres away.',
+  ],
+  twocolor: [
+    'Artisan dual extruder: import both STLs into Luban, give each its own extruder, select both and use Align. Or import the 3MF on its own, which keeps both parts in place.',
+    'Single extruder: print the 3MF or Relief STL and pause to change filament at the height shown above.',
+    'Print face-up so the color change is a flat layer; a prime tower keeps the colors clean.',
+  ],
+};
+
+function setPrintMode(mode) {
+  state.pmode = mode;
+  document.querySelectorAll('[data-pmode]').forEach((b) => {
+    const on = b.dataset.pmode === mode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-checked', on);
+  });
+  $('pReliefBox').hidden = mode !== 'relief';
+  $('pLithoBox').hidden = mode !== 'litho';
+  $('pTwoBox').hidden = mode !== 'twocolor';
+  $('pmodeHint').textContent = PRINT_HINTS[mode];
+  const ul = $('printTips');
+  ul.innerHTML = '';
+  for (const t of PRINT_TIPS[mode]) { const li = document.createElement('li'); li.textContent = t; ul.appendChild(li); }
+  invalidatePrint();
+}
+
+function updateSplitLabel() {
+  const depth = state.relief?.depth ?? num('depthMm');
+  $('o_pSplit').textContent = `${fmt(num('pSplit') * depth, 2)} mm`;
+}
+
+function invalidatePrint() {
+  if (!state.print) return;
+  state.print = null;
+  $('printResults').innerHTML = '<p class="hint">Settings changed: build the print model again.</p>';
+  $('lPreview').hidden = true;
+  document.querySelector('[data-view="print"]').disabled = true;
+  if (state.view === 'print') setView('relief');
+}
+
+function printParams() {
+  const mode = state.pmode;
+  const depth = state.relief.depth;
+  return {
+    mode,
+    shape: $('pShape').value,
+    tol: Number($('pTol').value),
+    hole: $('pHole').checked ? { d: num('pHoleD'), margin: num('pHoleM') } : null,
+    base: mode === 'twocolor' ? num('pBase2') : num('pBase'),
+    split: num('pSplit') * depth,
+    litho: {
+      min: num('lMin'), max: num('lMax'), frameW: num('lFrameW'), frameT: num('lFrameT'),
+      gamma: num('lGamma'), smooth: num('lSmooth'), mirror: $('lMirror').checked,
+    },
+  };
+}
+
+function validatePrint(p) {
+  const e = [];
+  if (!(p.base > 0) && p.mode !== 'litho') e.push('The base needs some thickness.');
+  if (p.mode === 'litho') {
+    if (!(p.litho.min > 0)) e.push('Thinnest must be above 0.');
+    if (!(p.litho.max > p.litho.min)) e.push('Thickest must be more than thinnest.');
+  }
+  if (p.hole && !(p.hole.d > 0)) e.push('Pick a hole diameter.');
+  return e;
+}
+
+async function buildPrint() {
+  if (!state.relief) return;
+  const params = printParams();
+  const errs = validatePrint(params);
+  if (errs.length) { $('printResults').innerHTML = ''; const pe = document.createElement('p'); pe.className = 'error'; pe.textContent = errs.join(' '); $('printResults').appendChild(pe); return; }
+  $('buildPrint').disabled = true;
+  setStatus('Building print model…');
+  try {
+    const t0 = performance.now();
+    const r = await call('print', { params }, [], (v, label) => showProgress(v, label ? `${label}…` : 'Working…'));
+    state.print = { ...r, params, ms: performance.now() - t0 };
+    renderPrintResults();
+    document.querySelector('[data-view="print"]').disabled = false;
+    setView('print');
+    setStatus('Print model ready');
+  } catch (err) {
+    setStatus(`Print model failed: ${err.message}`, true);
+    $('printResults').innerHTML = '';
+    const pe = document.createElement('p'); pe.className = 'error'; pe.textContent = err.message; $('printResults').appendChild(pe);
+  } finally {
+    showProgress(null);
+    $('buildPrint').disabled = false;
+  }
+}
+
+function renderPrintResults() {
+  const pr = state.print;
+  const box = $('printResults');
+  box.innerHTML = '';
+  const base = safeName(state.imageName);
+  const modeName = { relief: 'relief', litho: 'lithophane', twocolor: 'two-color' }[pr.params.mode];
+  const div = document.createElement('div');
+  div.className = 'result';
+  const h = document.createElement('h3');
+  h.textContent = `Print model: ${fmt(pr.size[0])} × ${fmt(pr.size[1])} × ${fmt(pr.size[2], 2)} mm`;
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const tris = pr.bodies.reduce((n, b) => n + b.triangles, 0);
+  meta.textContent = `${(tris / 1e6).toFixed(2)} M triangles · built in ${fmt(pr.ms / 1000, 1)} s`;
+  div.append(h, meta);
+  if (pr.colorChangeZ != null) {
+    const p = document.createElement('p');
+    p.className = 'summary';
+    p.textContent = `Color change at Z = ${fmt(pr.colorChangeZ, 2)} mm. For a single extruder, pause at the first layer above this height.`;
+    div.appendChild(p);
+  }
+  const btns = document.createElement('div');
+  btns.className = 'btns';
+  pr.bodies.forEach((b, k) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'primary';
+    const file = pr.bodies.length > 1 ? `${base}-${b.name.toLowerCase().replace(/\s+/g, '-')}.stl` : `${base}-${modeName}.stl`;
+    btn.textContent = `${b.name} STL (${fmtBytes(b.stlBytes)})`;
+    btn.onclick = () => printFile({ kind: 'stl', body: k }, file, 'model/stl');
+    btns.appendChild(btn);
+  });
+  const b3 = document.createElement('button');
+  b3.type = 'button';
+  b3.textContent = pr.bodies.length > 1 ? '3MF (both parts, aligned)' : '3MF';
+  b3.onclick = () => printFile({ kind: '3mf', title: `${state.imageName} ${modeName}` }, `${base}-${modeName}.3mf`, 'model/3mf');
+  btns.appendChild(b3);
+  div.appendChild(btns);
+  box.appendChild(div);
+
+  const cv = $('lPreview');
+  if (pr.litho) {
+    cv.width = pr.litho.w; cv.height = pr.litho.h;
+    cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(pr.litho.img), pr.litho.w, pr.litho.h), 0, 0);
+    cv.hidden = false;
+  } else cv.hidden = true;
+}
+
+async function printFile(req, name, type) {
+  setStatus('Writing file…');
+  try {
+    const r = await call('printfile', req);
+    download(r.bytes, name, type);
+    setStatus('Downloaded');
+  } catch (err) { setStatus(`Export failed: ${err.message}`, true); }
+}
+
+function bindPrintRange(id, unit, digits) {
+  const el = $(id), out = $(`o_${id}`);
+  const show = () => { out.textContent = `${Number(el.value).toFixed(digits)}${unit}`; };
+  el.addEventListener('input', () => { show(); invalidatePrint(); saveSettings(); });
+  show();
+}
+
 // ------------------------------------------------------------------ wiring
 function bindRange(id, unit = '', digits = 2) {
   const el = $(id), out = $(`o_${id}`);
@@ -777,8 +965,7 @@ async function init() {
   // tabs
   document.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => {
     document.querySelectorAll('[data-tab]').forEach((x) => x.setAttribute('aria-selected', x === b));
-    $('tab-fusion').hidden = b.dataset.tab !== 'fusion';
-    $('tab-artisan').hidden = b.dataset.tab !== 'artisan';
+    for (const t of ['fusion', 'artisan', 'print']) $(`tab-${t}`).hidden = b.dataset.tab !== t;
   }));
 
   // Fusion downloads
@@ -795,6 +982,22 @@ async function init() {
   });
   $('finishStep').addEventListener('input', describeOps);
   $('generate').addEventListener('click', generate);
+
+  // 3D print
+  document.querySelectorAll('[data-pmode]').forEach((b) => b.addEventListener('click', () => { setPrintMode(b.dataset.pmode); saveSettings(); }));
+  document.querySelectorAll('#tab-print input, #tab-print select').forEach((el) => {
+    if (el.type === 'color') { el.addEventListener('change', saveSettings); return; }
+    el.addEventListener('change', () => { invalidatePrint(); saveSettings(); });
+  });
+  bindPrintRange('lGamma', '', 2);
+  bindPrintRange('lSmooth', ' mm', 2);
+  $('pSplit').addEventListener('input', () => { updateSplitLabel(); invalidatePrint(); saveSettings(); });
+  $('pHole').addEventListener('change', () => { $('pHoleRow').hidden = !$('pHole').checked; });
+  for (const id of ['pColA', 'pColB']) $(id).addEventListener('input', () => { if (state.view === 'print') refreshView(); });
+  $('buildPrint').addEventListener('click', buildPrint);
+  $('pHoleRow').hidden = !$('pHole').checked;
+  setPrintMode(state.pmode);
+  updateSplitLabel();
 
   // bit dialog
   $('addTool').addEventListener('click', () => openToolDialog(null));

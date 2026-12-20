@@ -1,0 +1,127 @@
+// node tests/printmesh.test.mjs
+// Watertightness, orientation, accuracy and size of the 3D-print meshes.
+import { buildSolid, makeMask, meshSTL } from '../web/js/printmesh.js';
+
+let failures = 0;
+const check = (ok, msg) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${msg}`); if (!ok) failures++; };
+
+function analyse(mesh) {
+  const P = mesh.positions, I = mesh.indices;
+  const dir = new Map();
+  let bad = 0, degenerate = 0, vol = 0;
+  for (let t = 0; t < I.length; t += 3) {
+    const v = [I[t], I[t + 1], I[t + 2]];
+    if (v[0] === v[1] || v[1] === v[2] || v[0] === v[2]) degenerate++;
+    for (let k = 0; k < 3; k++) {
+      const key = `${v[k]},${v[(k + 1) % 3]}`;
+      dir.set(key, (dir.get(key) || 0) + 1);
+    }
+    const a = v[0] * 3, b = v[1] * 3, c = v[2] * 3;
+    vol += (P[a] * (P[b + 1] * P[c + 2] - P[b + 2] * P[c + 1])
+      - P[a + 1] * (P[b] * P[c + 2] - P[b + 2] * P[c])
+      + P[a + 2] * (P[b] * P[c + 1] - P[b + 1] * P[c])) / 6;
+  }
+  for (const [key, n] of dir) {
+    const [a, b] = key.split(',');
+    if (n !== 1 || dir.get(`${b},${a}`) !== 1) bad++;
+  }
+  return { bad, degenerate, vol };
+}
+
+// Sum of cell volumes (bilinear-ish reference) over cells whose 4 corners are solid
+function refVolume(top, zb, nx, ny, res, mask) {
+  let v = 0;
+  for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+    const p = [j * nx + i, j * nx + i + 1, (j + 1) * nx + i, (j + 1) * nx + i + 1];
+    if (!p.every((q) => mask[q])) continue;
+    v += ((top[p[0]] + top[p[1]] + top[p[2]] + top[p[3]]) / 4 - zb) * res * res;
+  }
+  return v;
+}
+
+const res = 0.1, W = 60, Hh = 40;
+const nx = Math.round(W / res) + 1, ny = Math.round(Hh / res) + 1;
+const H = new Float32Array(nx * ny);
+for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+  const x = i * res, y = (ny - 1 - j) * res;
+  const d = Math.hypot(x - 30, y - 20);
+  H[j * nx + i] = 4 * Math.max(0, 1 - (d / 15) ** 2) + (Math.abs(x - 48) < 2 && Math.abs(y - 12) < 6 ? 2.5 : 0)
+    + 0.15 * Math.sin(x * 2) * Math.sin(y * 1.7) * (x > 40 ? 1 : 0);
+}
+const base = 2;
+const top = H.map((h) => h + base);
+const alpha = new Float32Array(nx * ny);
+for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) alpha[j * nx + i] = H[j * nx + i] > 0.3 ? 1 : 0;
+
+const cases = [
+  ['rectangle', makeMask(nx, ny, res, 'rect', null, null), false],
+  ['circle + hanging hole', makeMask(nx, ny, res, 'circle', null, { d: 4, margin: 3 }), false],
+  ['oval, mirrored', makeMask(nx, ny, res, 'oval', null, null), true],
+  ['image outline (islands)', makeMask(nx, ny, res, 'alpha', alpha, null), false],
+];
+for (const tol of [0.01, 0.03]) {
+  for (const [name, mask, mirror] of cases) {
+    const t0 = Date.now();
+    const mesh = buildSolid({ top, zBottom: 0, nx, ny, res, mask, tol, mirror });
+    const ms = Date.now() - t0;
+    const a = analyse(mesh);
+    const ref = refVolume(top, 0, nx, ny, res, mask);
+    const full = 2 * (nx - 1) * (ny - 1);
+    check(a.bad === 0 && a.degenerate === 0, `${name} tol ${tol}: watertight (${a.bad} bad edges, ${a.degenerate} degenerate)`);
+    check(a.vol > 0 && Math.abs(a.vol - ref) / ref < 0.01, `${name} tol ${tol}: outward and volume ${a.vol.toFixed(0)} ≈ ${ref.toFixed(0)} mm³`);
+    console.log(`      ${mesh.stats.topTriangles} top triangles (${(100 * mesh.stats.topTriangles / full).toFixed(0)}% of full grid), ${ms} ms`);
+  }
+}
+
+// accuracy: a fine mesh must stay within tol of every grid sample (check by re-rasterising)
+{
+  const mask = makeMask(nx, ny, res, 'rect', null, null);
+  const tol = 0.02;
+  const mesh = buildSolid({ top, nx, ny, res, mask, tol });
+  const P = mesh.positions, I = mesh.indices;
+  let worst = 0;
+  for (let t = 0; t < I.length; t += 3) {
+    const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
+    if (P[a + 2] === 0 && P[b + 2] === 0 && P[c + 2] === 0) continue; // bottom
+    if (P[a] === P[b] && P[b] === P[c]) continue;
+    const xs = [P[a], P[b], P[c]], ys = [P[a + 1], P[b + 1], P[c + 1]], zs = [P[a + 2], P[b + 2], P[c + 2]];
+    const det = (ys[1] - ys[2]) * (xs[0] - xs[2]) + (xs[2] - xs[1]) * (ys[0] - ys[2]);
+    if (Math.abs(det) < 1e-12) continue; // wall
+    const i0 = Math.round(Math.min(...xs) / res), i1 = Math.round(Math.max(...xs) / res);
+    const j0 = Math.round((Hh - Math.max(...ys)) / res), j1 = Math.round((Hh - Math.min(...ys)) / res);
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const x = i * res, y = Hh - j * res;
+      const l1 = ((ys[1] - ys[2]) * (x - xs[2]) + (xs[2] - xs[1]) * (y - ys[2])) / det;
+      const l2 = ((ys[2] - ys[0]) * (x - xs[2]) + (xs[0] - xs[2]) * (y - ys[2])) / det;
+      const l3 = 1 - l1 - l2;
+      if (l1 < -1e-6 || l2 < -1e-6 || l3 < -1e-6) continue;
+      const z = l1 * zs[0] + l2 * zs[1] + l3 * zs[2];
+      worst = Math.max(worst, Math.abs(z - top[j * nx + i]));
+    }
+  }
+  check(worst <= tol * 2 + 1e-4, `surface within tolerance: worst ${worst.toFixed(4)} mm (tol ${tol})`);
+}
+
+// two-color split: lower + upper bodies fill the same volume as the single solid
+{
+  const mask = makeMask(nx, ny, res, 'rect', null, null);
+  const s = 1.2;
+  const lower = buildSolid({ top: H.map((h) => base + Math.min(h, s)), zBottom: 0, nx, ny, res, mask, tol: 0.01 });
+  const upMask = mask.map((m, k) => (m && H[k] > s + 0.02 ? 1 : 0));
+  const upper = buildSolid({ top, zBottom: base + s, nx, ny, res, mask: upMask, tol: 0.01 });
+  const single = buildSolid({ top, zBottom: 0, nx, ny, res, mask, tol: 0.01 });
+  const [la, ua, sa] = [analyse(lower), analyse(upper), analyse(single)];
+  check(la.bad === 0 && ua.bad === 0, `two-color bodies watertight (${la.bad}, ${ua.bad})`);
+  const diff = Math.abs(la.vol + ua.vol - sa.vol) / sa.vol;
+  check(diff < 0.01, `two-color volumes add up: ${la.vol.toFixed(0)} + ${ua.vol.toFixed(0)} vs ${sa.vol.toFixed(0)} mm³ (${(diff * 100).toFixed(2)}%)`);
+}
+
+// STL size
+{
+  const mesh = buildSolid({ top, nx, ny, res, mask: makeMask(nx, ny, res, 'rect', null, null), tol: 0.01 });
+  const stl = meshSTL(mesh);
+  check(stl.length === 84 + 50 * mesh.indices.length / 3, `STL size consistent (${(stl.length / 1e6).toFixed(1)} MB)`);
+}
+
+console.log(failures ? `\n${failures} FAILED` : '\nall passed');
+process.exit(failures ? 1 : 0);

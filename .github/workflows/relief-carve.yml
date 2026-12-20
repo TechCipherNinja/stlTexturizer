@@ -32,9 +32,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Toolpath engine tests
+      - name: Toolpath and print mesh tests
         working-directory: images/relief-carve
-        run: node tests/toolpath.test.mjs
+        run: |
+          node tests/toolpath.test.mjs
+          node tests/printmesh.test.mjs
 
   # Native runners for each arch: much faster than building under QEMU emulation
   build:
