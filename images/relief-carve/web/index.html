@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relief Carve</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">{ "imports": { "three": "./vendor/three.module.js" } }</script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><img src="icon.svg" alt="" width="26" height="26"><span>Relief Carve</span><small id="version"></small></div>
+    <div class="top-actions">
+      <span id="status" class="status" role="status" aria-live="polite"></span>
+      <label class="theme">Theme
+        <select id="theme"><option value="dark">Dark</option><option value="light">Light</option></select>
+      </label>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ============================================================ left: image + relief -->
+    <aside class="panel" id="left">
+      <section class="card">
+        <h2>1 · Image</h2>
+        <label class="drop" id="drop" tabindex="0">
+          <input type="file" id="file" accept="image/*" hidden>
+          <img id="thumb" alt="" hidden>
+          <span id="dropText">Drop an image here, paste one, or <u>browse</u></span>
+        </label>
+        <p class="hint" id="imgInfo"></p>
+      </section>
+
+      <section class="card">
+        <h2>2 · Size</h2>
+        <div class="row2">
+          <label>Width (mm)<input type="number" id="widthMm" min="5" max="400" step="1" value="150"></label>
+          <label>Height (mm)<input type="number" id="heightMm" min="5" max="400" step="1" value="100"></label>
+        </div>
+        <label class="check"><input type="checkbox" id="lockAspect" checked> Keep image proportions</label>
+        <label>Resolution
+          <select id="res">
+            <option value="0.05">0.05 mm (very fine, slow)</option>
+            <option value="0.1">0.1 mm (fine)</option>
+            <option value="0.15" selected>0.15 mm (recommended)</option>
+            <option value="0.2">0.2 mm</option>
+            <option value="0.3">0.3 mm (fast draft)</option>
+          </select>
+        </label>
+        <p class="hint" id="gridInfo"></p>
+      </section>
+
+      <section class="card">
+        <h2>3 · Height from</h2>
+        <div class="seg" role="radiogroup" aria-label="Height source">
+          <button type="button" data-source="gray" class="on" role="radio" aria-checked="true">Brightness</button>
+          <button type="button" data-source="depth" role="radio" aria-checked="false">AI depth</button>
+        </div>
+        <p class="hint" id="sourceHint">Bright = high, dark = low. Best for logos, line art and images made for carving.</p>
+        <div id="aiBox" hidden>
+          <div class="row2">
+            <label>AI detail
+              <select id="aiSize">
+                <option value="518">Standard (fast)</option>
+                <option value="770" selected>High</option>
+                <option value="1036">Max (slow)</option>
+              </select>
+            </label>
+            <button type="button" id="runAi" class="primary self-end">Run AI depth</button>
+          </div>
+          <p class="hint" id="aiStatus"></p>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>4 · Shape</h2>
+        <label>Relief depth <output id="o_depthMm"></output>
+          <input type="range" id="depthMm" min="0.5" max="30" step="0.1" value="6"></label>
+        <label class="check"><input type="checkbox" id="invert"> Invert (dark = high)</label>
+        <label>Background cutoff <output id="o_background"></output>
+          <input type="range" id="background" min="0" max="0.9" step="0.01" value="0"></label>
+        <label>Height curve <output id="o_gamma"></output>
+          <input type="range" id="gamma" min="0.3" max="3" step="0.05" value="1"></label>
+        <label>Smoothing <output id="o_smoothMm"></output>
+          <input type="range" id="smoothMm" min="0" max="3" step="0.05" value="0.2"></label>
+        <label>Sharpen <output id="o_sharpen"></output>
+          <input type="range" id="sharpen" min="0" max="2" step="0.05" value="0"></label>
+        <label id="photoDetailRow">Fine detail from photo <output id="o_photoDetail"></output>
+          <input type="range" id="photoDetail" min="0" max="1" step="0.01" value="0.25"></label>
+        <label>Flat frame rim <output id="o_frameMm"></output>
+          <input type="range" id="frameMm" min="0" max="20" step="0.5" value="0"></label>
+        <label class="check"><input type="checkbox" id="useAlpha" checked> Transparent areas become the floor</label>
+      </section>
+    </aside>
+
+    <!-- ============================================================ centre: 3D view -->
+    <section class="view">
+      <div id="viewer" class="viewer"></div>
+      <div class="view-empty" id="viewEmpty">
+        <p><strong>Relief Carve</strong></p>
+        <p>Load an image to turn it into a carvable relief.<br>Finish the toolpaths in Fusion 360, or right here for the Snapmaker Artisan.</p>
+      </div>
+      <div class="view-bar">
+        <div class="seg small" role="radiogroup" aria-label="Preview">
+          <button type="button" data-view="relief" class="on" role="radio" aria-checked="true">Relief</button>
+          <button type="button" data-view="sim" role="radio" aria-checked="false" disabled>Simulated cut</button>
+        </div>
+        <label class="check small"><input type="checkbox" id="showPaths" disabled> Toolpaths</label>
+        <label class="small">Light <input type="range" id="light" min="0" max="360" step="5" value="135"></label>
+        <div class="swatches" aria-label="Wood colour">
+          <button type="button" data-color="#d2ad7f" style="background:#d2ad7f" title="Maple"></button>
+          <button type="button" data-color="#8a5a3b" style="background:#8a5a3b" title="Walnut"></button>
+          <button type="button" data-color="#c9b28f" style="background:#c9b28f" title="MDF"></button>
+          <button type="button" data-color="#b8bcc4" style="background:#b8bcc4" title="Plain"></button>
+        </div>
+        <button type="button" id="topView" class="small">Top</button>
+        <button type="button" id="resetView" class="small">Reset view</button>
+      </div>
+      <div class="progress" id="progress" hidden><div class="bar"><span></span></div><em></em></div>
+    </section>
+
+    <!-- ============================================================ right: output -->
+    <aside class="panel" id="right">
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="fusion" aria-selected="true">Fusion 360 / files</button>
+        <button type="button" role="tab" data-tab="artisan" aria-selected="false">Artisan G-code</button>
+      </div>
+
+      <!-- Fusion -->
+      <div class="tabpane" id="tab-fusion">
+        <section class="card">
+          <h2>STL for Fusion 360</h2>
+          <div class="row2">
+            <label>Mesh spacing
+              <select id="stlStep"></select>
+            </label>
+            <label>Base under relief (mm)<input type="number" id="stlBase" min="0" max="50" step="0.5" value="2"></label>
+          </div>
+          <p class="hint" id="stlInfo"></p>
+          <button type="button" class="primary wide" id="dlStl" disabled>Download STL</button>
+        </section>
+        <section class="card">
+          <h2>16-bit height map</h2>
+          <p class="hint">Grayscale PNG at full resolution (white = top). Opens in Vectric Aspire/VCarve, Carveco and other image-relief tools; the file stores its physical size.</p>
+          <button type="button" class="wide" id="dlPng" disabled>Download PNG height map</button>
+        </section>
+        <section class="card notes">
+          <h2>Finishing in Fusion 360</h2>
+          <ol>
+            <li><b>Insert → Insert Mesh</b>, pick the STL, units <b>mm</b>. Fusion's Manufacture workspace can machine the mesh body directly.</li>
+            <li><b>Setup</b>: stock = box around the model (top offset 0 if the relief top is the stock top). Put the WCS origin on the <b>top of the stock</b>, at the same point you'll zero on the Artisan.</li>
+            <li><b>Roughing</b>: 3D Adaptive Clearing, 3.175 mm flat end mill, stepdown 1 mm, stock to leave 0.3 mm.</li>
+            <li><b>Finishing</b>: 3D Parallel (or Scallop), ball end mill or V-bit, stepover 0.1–0.3 mm.</li>
+            <li><b>Post Process</b> with a Snapmaker post, then load the file on the Artisan. Check the spindle line: the generic post always writes <code>M3 P100</code> (full speed).</li>
+          </ol>
+          <p class="hint">Tip: set the mesh spacing no finer than your finishing stepover. Very dense meshes make Fusion slow.</p>
+        </section>
+      </div>
+
+      <!-- Artisan -->
+      <div class="tabpane" id="tab-artisan" hidden>
+        <section class="card">
+          <h2>Job</h2>
+          <div class="row2">
+            <label>Material
+              <select id="material"></select>
+            </label>
+            <label>Origin (XY zero)
+              <select id="origin">
+                <option value="center">Center of relief</option>
+                <option value="bottom-left">Bottom-left corner</option>
+                <option value="bottom-right">Bottom-right corner</option>
+                <option value="top-left">Top-left corner</option>
+                <option value="top-right">Top-right corner</option>
+              </select>
+            </label>
+          </div>
+          <p class="hint">Z zero = <b>top of the stock</b>. Zero the bit there on the Artisan before each file.</p>
+          <div class="row2">
+            <label>Relief top below stock (mm)<input type="number" id="topOffset" min="0" max="20" step="0.1" value="0"></label>
+            <label>Safe height (mm)<input type="number" id="safeZ" min="1" max="50" step="0.5" value="5"></label>
+          </div>
+          <label>Edges
+            <select id="edges">
+              <option value="inside">Keep the bit inside the relief (leaves a rim)</option>
+              <option value="past">Run past the edges (bit overhangs by its radius)</option>
+            </select>
+          </label>
+        </section>
+
+        <section class="card op" id="roughCard">
+          <h2><label class="check"><input type="checkbox" id="roughOn" checked> Roughing</label></h2>
+          <div class="opbody">
+            <label>Bit <select id="roughTool"></select></label>
+            <p class="hint tooldesc" id="roughDesc"></p>
+            <div class="row3">
+              <label>Stepover (%)<input type="number" id="roughStepPct" min="5" max="90" step="1" value="40"></label>
+              <label>Stepdown (mm)<input type="number" id="roughStepdown" min="0.1" max="5" step="0.1"></label>
+              <label>Leave (mm)<input type="number" id="roughAllow" min="0" max="2" step="0.05" value="0.3"></label>
+            </div>
+            <div class="row3">
+              <label>Feed (mm/min)<input type="number" id="roughFeed" min="10" max="3000" step="10"></label>
+              <label>Plunge (mm/min)<input type="number" id="roughPlunge" min="10" max="2000" step="10"></label>
+              <label>Spindle (rpm)<input type="number" id="roughRpm" min="8000" max="18000" step="250"></label>
+            </div>
+          </div>
+        </section>
+
+        <section class="card op" id="finishCard">
+          <h2><label class="check"><input type="checkbox" id="finishOn" checked> Finishing</label></h2>
+          <div class="opbody">
+            <label>Bit <select id="finishTool"></select></label>
+            <p class="hint tooldesc" id="finishDesc"></p>
+            <div class="row3">
+              <label>Stepover (mm)<input type="number" id="finishStep" min="0.02" max="3" step="0.01" value="0.2"></label>
+              <label>Direction
+                <select id="finishDir">
+                  <option value="x">Along X</option>
+                  <option value="y">Along Y</option>
+                  <option value="xy">X then Y (smoothest)</option>
+                </select>
+              </label>
+              <label id="finishStepdownRow">Stepdown (mm)<input type="number" id="finishStepdown" min="0.1" max="5" step="0.1" value="1"></label>
+            </div>
+            <div class="row3">
+              <label>Feed (mm/min)<input type="number" id="finishFeed" min="10" max="3000" step="10"></label>
+              <label>Plunge (mm/min)<input type="number" id="finishPlunge" min="10" max="2000" step="10"></label>
+              <label>Spindle (rpm)<input type="number" id="finishRpm" min="8000" max="18000" step="250"></label>
+            </div>
+            <p class="hint" id="scallop"></p>
+          </div>
+        </section>
+
+        <details class="card">
+          <summary>Machine settings</summary>
+          <div class="row2">
+            <label>Jog speed (mm/min)<input type="number" id="jog" min="100" max="6000" step="50" value="1500"></label>
+            <label>Park height at end (mm)<input type="number" id="endZ" min="1" max="100" step="1" value="20"></label>
+          </div>
+          <div class="row2">
+            <label>Spindle command
+              <select id="spindleMode">
+                <option value="percent">M3 P% (same as Luban)</option>
+                <option value="rpm">M3 S rpm</option>
+              </select>
+            </label>
+            <label>Spin-up wait (s)<input type="number" id="dwell" min="0" max="30" step="1" value="3"></label>
+          </div>
+          <p class="hint">The 200W module runs 8,000–18,000 rpm; P100 = 18,000 rpm.</p>
+        </details>
+
+        <button type="button" class="primary wide big" id="generate" disabled>Generate toolpaths</button>
+        <div id="results"></div>
+
+        <section class="card">
+          <h2>Bit library</h2>
+          <p class="hint">Snapmaker's standard bits are built in. Add your own (saved on your Umbrel, shared by every computer that opens this app).</p>
+          <ul class="toollist" id="customList"></ul>
+          <button type="button" class="wide" id="addTool">Add a custom bit</button>
+        </section>
+      </div>
+    </aside>
+  </main>
+
+  <dialog id="toolDialog">
+    <form method="dialog" id="toolForm">
+      <h2 id="toolDialogTitle">Custom bit</h2>
+      <label>Name<input type="text" id="t_name" maxlength="80" required placeholder="e.g. 0.25 mm tapered ball nose"></label>
+      <label>Type
+        <select id="t_type">
+          <option value="flat">Flat end mill</option>
+          <option value="ball">Ball end mill</option>
+          <option value="vbit">V-bit</option>
+          <option value="taperedball">Tapered ball nose</option>
+        </select>
+      </label>
+      <div class="row2">
+        <label><span id="t_diaLabel">Cutting diameter (mm)</span><input type="number" id="t_diameter" min="0.1" max="25" step="0.001" value="3.175"></label>
+        <label class="tapered">Tip diameter (mm)<input type="number" id="t_tip" min="0" max="10" step="0.001" value="0.5"></label>
+      </div>
+      <div class="row2">
+        <label class="tapered">Included angle (°)<input type="number" id="t_angle" min="1" max="179" step="0.5" value="30"></label>
+        <label>Flute length (mm)<input type="number" id="t_flute" min="0.5" max="60" step="0.5" value="12"></label>
+      </div>
+      <p class="hint" id="t_help"></p>
+      <fieldset>
+        <legend>Feeds for this bit (all materials)</legend>
+        <div class="row3">
+          <label>Feed<input type="number" id="t_feed" min="10" max="3000" step="10" value="300"></label>
+          <label>Plunge<input type="number" id="t_plunge" min="10" max="2000" step="10" value="150"></label>
+          <label>Stepdown<input type="number" id="t_stepdown" min="0.05" max="5" step="0.05" value="0.5"></label>
+        </div>
+        <label>Spindle (rpm)<input type="number" id="t_rpm" min="8000" max="18000" step="250" value="18000"></label>
+      </fieldset>
+      <p class="error" id="t_error"></p>
+      <div class="dlg-actions">
+        <button type="button" id="t_delete" class="danger" hidden>Delete</button>
+        <span></span>
+        <button type="button" id="t_cancel">Cancel</button>
+        <button type="submit" class="primary" id="t_save">Save bit</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
