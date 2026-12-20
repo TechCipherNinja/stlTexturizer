@@ -105,6 +105,7 @@
         <div class="seg small" role="radiogroup" aria-label="Preview">
           <button type="button" data-view="relief" class="on" role="radio" aria-checked="true">Relief</button>
           <button type="button" data-view="sim" role="radio" aria-checked="false" disabled>Simulated cut</button>
+          <button type="button" data-view="print" role="radio" aria-checked="false" disabled>Print model</button>
         </div>
         <label class="check small"><input type="checkbox" id="showPaths" disabled> Toolpaths</label>
         <label class="small">Light <input type="range" id="light" min="0" max="360" step="5" value="135"></label>
@@ -123,8 +124,9 @@
     <!-- ============================================================ right: output -->
     <aside class="panel" id="right">
       <div class="tabs" role="tablist">
-        <button type="button" role="tab" data-tab="fusion" aria-selected="true">Fusion 360 / files</button>
+        <button type="button" role="tab" data-tab="fusion" aria-selected="true">Fusion / files</button>
         <button type="button" role="tab" data-tab="artisan" aria-selected="false">Artisan G-code</button>
+        <button type="button" role="tab" data-tab="print" aria-selected="false">3D print</button>
       </div>
 
       <!-- Fusion -->
@@ -258,6 +260,89 @@
           <p class="hint">Snapmaker's standard bits are built in. Add your own (saved on your Umbrel, shared by every computer that opens this app).</p>
           <ul class="toollist" id="customList"></ul>
           <button type="button" class="wide" id="addTool">Add a custom bit</button>
+        </section>
+      </div>
+
+      <!-- 3D print -->
+      <div class="tabpane" id="tab-print" hidden>
+        <section class="card">
+          <h2>Print mode</h2>
+          <div class="seg" role="radiogroup" aria-label="Print mode">
+            <button type="button" data-pmode="relief" class="on" role="radio" aria-checked="true">Relief</button>
+            <button type="button" data-pmode="litho" role="radio" aria-checked="false">Lithophane</button>
+            <button type="button" data-pmode="twocolor" role="radio" aria-checked="false">Two-color</button>
+          </div>
+          <p class="hint" id="pmodeHint"></p>
+        </section>
+
+        <section class="card">
+          <h2>Shape</h2>
+          <div class="row2">
+            <label>Outline
+              <select id="pShape">
+                <option value="rect">Rectangle</option>
+                <option value="circle">Circle</option>
+                <option value="oval">Oval</option>
+                <option value="alpha">Image outline (cut away transparent areas)</option>
+              </select>
+            </label>
+            <label>Mesh detail
+              <select id="pTol">
+                <option value="0.005">Very fine (±0.005 mm)</option>
+                <option value="0.01" selected>Fine (±0.01 mm)</option>
+                <option value="0.02">Standard (±0.02 mm)</option>
+                <option value="0.05">Draft (±0.05 mm)</option>
+              </select>
+            </label>
+          </div>
+          <label class="check"><input type="checkbox" id="pHole"> Hanging hole near the top</label>
+          <div class="row2" id="pHoleRow" hidden>
+            <label>Hole diameter (mm)<input type="number" id="pHoleD" min="1" max="20" step="0.5" value="4"></label>
+            <label>From top edge (mm)<input type="number" id="pHoleM" min="1" max="40" step="0.5" value="4"></label>
+          </div>
+          <p class="hint">Print detail comes from the resolution in step 2: 0.1 mm or finer suits a 0.4 mm nozzle.</p>
+        </section>
+
+        <section class="card" id="pReliefBox">
+          <h2>Relief print</h2>
+          <label>Base thickness under the relief (mm)<input type="number" id="pBase" min="0.4" max="30" step="0.2" value="2"></label>
+        </section>
+
+        <section class="card" id="pLithoBox" hidden>
+          <h2>Lithophane</h2>
+          <div class="row2">
+            <label>Thinnest (mm)<input type="number" id="lMin" min="0.4" max="5" step="0.1" value="0.8"></label>
+            <label>Thickest (mm)<input type="number" id="lMax" min="1" max="10" step="0.1" value="3"></label>
+          </div>
+          <div class="row2">
+            <label>Frame width (mm)<input type="number" id="lFrameW" min="0" max="20" step="0.5" value="3"></label>
+            <label>Frame thickness (mm)<input type="number" id="lFrameT" min="1" max="15" step="0.5" value="4"></label>
+          </div>
+          <label>Contrast curve <output id="o_lGamma"></output><input type="range" id="lGamma" min="0.4" max="2.5" step="0.05" value="1"></label>
+          <label>Smoothing <output id="o_lSmooth"></output><input type="range" id="lSmooth" min="0" max="1" step="0.05" value="0.1"></label>
+          <label class="check"><input type="checkbox" id="lMirror"> Smooth side faces the viewer (mirrors the texture)</label>
+          <p class="hint">Uses the image's brightness (dark = thick), whatever is picked in step 3.</p>
+          <canvas id="lPreview" class="litho" hidden></canvas>
+        </section>
+
+        <section class="card" id="pTwoBox" hidden>
+          <h2>Two-color split</h2>
+          <label>Base thickness under the relief (mm)<input type="number" id="pBase2" min="0.4" max="30" step="0.2" value="2"></label>
+          <label>Color change height above the relief floor <output id="o_pSplit"></output>
+            <input type="range" id="pSplit" min="0" max="1" step="0.005" value="0.3"></label>
+          <div class="row2">
+            <label>Base color<input type="color" id="pColA" value="#20232a"></label>
+            <label>Top color<input type="color" id="pColB" value="#e8dcc4"></label>
+          </div>
+          <p class="hint">Everything below the line prints in the base color, everything above in the top color.</p>
+        </section>
+
+        <button type="button" class="primary wide big" id="buildPrint" disabled>Build print model</button>
+        <div id="printResults"></div>
+
+        <section class="card notes">
+          <h2>Printing tips</h2>
+          <ul id="printTips"></ul>
         </section>
       </div>
     </aside>

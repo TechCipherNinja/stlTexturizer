@@ -12,6 +12,12 @@ Image → high-resolution CNC relief, packaged for umbrelOS (`maker-relief-carve
   (ball, V-bit, tapered ball nose; X, Y or X+Y raster), simulated result preview, and
   `.cnc` files with the same header Luban writes for the Artisan (`levelTwoCNCToolheadForSM2`,
   machine `A400`) so the touchscreen shows the thumbnail, size and time.
+- **3D printing**: relief prints, lithophanes (dark = thick, frame, optional mirror, backlit
+  preview) and two-color splits (base body + raised body for dual extrusion, plus the Z
+  height for a single-extruder filament change). Rectangle, circle, oval or image-outline
+  shapes, optional hanging hole. Meshes are watertight and adaptively simplified (RTIN, the
+  scheme behind Mapbox's Martini) to a chosen tolerance; output as STL per body and a 3MF
+  with all parts in place.
 - **Bit library**: Snapmaker's 3.175 mm and 4 mm shank sets with the feeds from Snapmaker's
   *Recommended parameters for 200W CNC module*, plus custom bits saved in `/data/tools.json`.
 
@@ -24,6 +30,7 @@ Image → high-resolution CNC relief, packaged for umbrelOS (`maker-relief-carve
 | `web/js/relief.js` | Height-map pipeline (browser worker) |
 | `web/js/toolpath.js` | Drop-cutter on the height grid for flat / ball / V / tapered ball profiles, raster roughing and finishing, staircase handling at steep walls, G-code writer, cut simulation |
 | `web/js/export.js` | STL and 16-bit PNG writers |
+| `web/js/printmesh.js` | Shape masks, adaptive watertight solids, STL/3MF writers for 3D printing |
 
 The Dockerfile downloads three.js, fflate and the ONNX model at build time, so the running
 app makes no outside requests.
@@ -41,10 +48,13 @@ app makes no outside requests.
 ## Tests
 
     node tests/toolpath.test.mjs
+    node tests/printmesh.test.mjs
 
 The tests simulate the material on the design grid and check that no move gouges the final
 surface, no rapid move touches remaining stock, the finish gets within tolerance, and the
-G-code header and moves read back correctly.
+G-code header and moves read back correctly. The print mesh tests check that every shape is
+watertight with outward normals, matches the reference volume, stays within the mesh
+tolerance, and that the two-color bodies add up to the single solid.
 
 ## Run without Umbrel
 
