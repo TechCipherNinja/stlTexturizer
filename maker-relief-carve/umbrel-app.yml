@@ -4,7 +4,7 @@ name: Relief Carve
 tagline: Turn any image into a relief to CNC carve or 3D print
 icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/icon.svg
 category: files
-version: "1.1.0"
+version: "1.2.0"
 port: 8733
 description: >-
   Relief Carve turns a photo, logo or drawing into a high-resolution 3D relief for CNC
@@ -22,7 +22,8 @@ description: >-
 
 
   Or 3D print it: a solid relief, a backlit lithophane, or a two-color split for the
-  Artisan's dual extruder (two aligned STLs plus a 3MF with both parts). Outlines can be
+  Artisan's dual extruder (two aligned STLs plus a 3MF with both parts), optionally with
+  the sides wrapped in one color. Outlines can be
   a rectangle, circle, oval or the image's own outline, with an optional hanging hole, and
   meshes are simplified adaptively so detail stays sharp while files stay small.
 
@@ -41,9 +42,8 @@ gallery:
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-2.jpg
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-3.jpg
 releaseNotes: >-
-  New 3D print tab: relief prints, lithophanes and two-color splits for dual extrusion,
-  with rectangle, circle, oval or image-outline shapes, an optional hanging hole, and
-  watertight, adaptively simplified STL and 3MF files.
+  Two-color prints can now wrap the side walls in one color (top or base) with an
+  adjustable skin, instead of showing the color change on the sides. Off by default.
 dependencies: []
 path: ""
 defaultUsername: ""

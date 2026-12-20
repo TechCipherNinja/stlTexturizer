@@ -2,7 +2,7 @@
 import { buildRelief, resample } from './relief.js';
 import { planOperation, moveStats, originOffset, simulate, writeGcode, toolReach } from './toolpath.js';
 import { reliefSTL, grayPNG } from './export.js';
-import { buildSolid, makeMask, meshSTL, mesh3MF } from './printmesh.js';
+import { buildSolid, makeMask, meshSTL, mesh3MF, edgeDistance, twoColorBodies } from './printmesh.js';
 import { buildRelief as buildHeights } from './relief.js';
 import { zipSync, strToU8 } from '../vendor/fflate.mjs';
 
@@ -112,26 +112,6 @@ function doZip(m) {
 
 // ---------------------------------------------------------------- 3D printing
 
-// Distance (mm) from each solid cell to the nearest non-solid cell or grid edge.
-function edgeDistance(mask, nx, ny, res) {
-  const INF = 1e9, d = new Float32Array(nx * ny);
-  for (let k = 0; k < d.length; k++) d[k] = mask[k] ? INF : 0;
-  const a = 1, b = Math.SQRT2;
-  const at = (i, j) => (i < 0 || j < 0 || i >= nx || j >= ny ? 0 : d[j * nx + i]);
-  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-    const k = j * nx + i;
-    if (!d[k]) continue;
-    d[k] = Math.min(d[k], at(i - 1, j) + a, at(i, j - 1) + a, at(i - 1, j - 1) + b, at(i + 1, j - 1) + b);
-  }
-  for (let j = ny - 1; j >= 0; j--) for (let i = nx - 1; i >= 0; i--) {
-    const k = j * nx + i;
-    if (!d[k]) continue;
-    d[k] = Math.min(d[k], at(i + 1, j) + a, at(i, j + 1) + a, at(i + 1, j + 1) + b, at(i - 1, j + 1) + b);
-  }
-  for (let k = 0; k < d.length; k++) d[k] *= res;
-  return d;
-}
-
 function doPrint(m) {
   if (!relief) throw new Error('Build the relief first.');
   const { H, nx, ny, res, depth } = relief;
@@ -140,7 +120,7 @@ function doPrint(m) {
   const hole = p.hole ? { d: p.hole.d, margin: p.hole.margin } : null;
   const mask = makeMask(nx, ny, res, p.shape, lastSrc?.alpha, hole);
   const bodies = [];
-  let preview, previewSplit = null, litho = null, colorChangeZ = null;
+  let preview, previewSplit = null, litho = null, colorChangeZ = null, colorChangeNote = null;
 
   if (p.mode === 'litho') {
     const L = p.litho;
@@ -173,24 +153,13 @@ function doPrint(m) {
     }
     litho = { img, w, h: hgt };
   } else if (p.mode === 'twocolor') {
-    const s = Math.min(depth - 0.05, Math.max(0.05, p.split));
-    const lowerTop = new Float32Array(nx * ny);
-    const upperTop = new Float32Array(nx * ny);
-    const upperMask = new Uint8Array(nx * ny);
-    let upperCount = 0;
-    for (let k = 0; k < H.length; k++) {
-      lowerTop[k] = p.base + Math.min(H[k], s);
-      upperTop[k] = p.base + H[k];
-      if (mask[k] && H[k] > s + 0.02) { upperMask[k] = 1; upperCount++; }
-    }
-    progress(0.15, 'Meshing the base color');
-    bodies.push({ name: 'Base color', mesh: buildSolid({ top: lowerTop, zBottom: 0, nx, ny, res, mask, tol: p.tol }) });
-    if (!upperCount) throw new Error('Nothing is above the split height; lower it.');
-    progress(0.6, 'Meshing the top color');
-    bodies.push({ name: 'Top color', mesh: buildSolid({ top: upperTop, zBottom: p.base + s, nx, ny, res, mask: upperMask, tol: p.tol }) });
-    preview = upperTop;
-    previewSplit = p.base + s;
-    colorChangeZ = p.base + s;
+    progress(0.15, 'Meshing the two colors');
+    const tc = twoColorBodies(H, mask, nx, ny, res, depth, p);
+    bodies.push(...tc.bodies);
+    preview = tc.preview;
+    previewSplit = tc.colorMask;
+    colorChangeZ = tc.colorChangeZ;
+    colorChangeNote = tc.colorChangeNote;
   } else {
     const top = new Float32Array(nx * ny);
     for (let k = 0; k < top.length; k++) top[k] = p.base + H[k];
@@ -205,7 +174,7 @@ function doPrint(m) {
   const transfer = [out.buffer];
   if (litho) transfer.push(litho.img.buffer);
   post({
-    type: 'print', id: m.id, preview: out, previewSplit, litho, colorChangeZ,
+    type: 'print', id: m.id, preview: out, previewSplit, litho, colorChangeZ, colorChangeNote,
     bodies: bodies.map((b) => ({ name: b.name, ...b.mesh.stats, stlBytes: 84 + 50 * b.mesh.stats.triangles })),
     size: [(nx - 1) * res, (ny - 1) * res, out.reduce((a, v) => (v > a ? v : a), 0)],
   }, transfer);

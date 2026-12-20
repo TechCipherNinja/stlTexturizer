@@ -126,13 +126,15 @@ class MeshBuilder {
   finish() { return { positions: Float32Array.from(this.pos), indices: Uint32Array.from(this.idx) }; }
 }
 
-// top: Float32 nx*ny absolute Z of the top surface (mm). zBottom: flat bottom Z.
+// top: Float32 nx*ny absolute Z of the top surface (mm). zBottom: flat bottom Z, or
+// bottom: Float32 nx*ny bottom Z per sample (for bodies that step down, e.g. a side skin).
 // mask: Uint8 nx*ny (1 = solid). mirror: flip left-right.
-export function buildSolid({ top, zBottom = 0, nx, ny, res, mask, tol = 0.01, mirror = false }) {
+export function buildSolid({ top, zBottom = 0, bottom = null, nx, ny, res, mask, tol = 0.01, mirror = false }) {
   const G = nextGrid(Math.max(nx, ny));
   if (G > 4097) throw new Error('The model is too large to mesh at this resolution; choose a coarser resolution.');
   const inside = new Uint8Array(G * G);
   const terrain = new Float32Array(G * G);
+  const bterrain = bottom ? new Float32Array(G * G) : null;
   let count = 0;
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
     const src = j * nx + (mirror ? nx - 1 - i : i);
@@ -140,6 +142,7 @@ export function buildSolid({ top, zBottom = 0, nx, ny, res, mask, tol = 0.01, mi
     const p = j * G + i;
     inside[p] = 1;
     terrain[p] = top[src];
+    if (bterrain) bterrain[p] = bottom[src];
     count++;
   }
   if (!count) throw new Error('Nothing to print: the outline is empty.');
@@ -156,6 +159,7 @@ export function buildSolid({ top, zBottom = 0, nx, ny, res, mask, tol = 0.01, mi
     if (edge) forced[p] = 1;
   }
   const errors = rtinErrors(terrain, forced, G);
+  const berrors = bterrain ? rtinErrors(bterrain, forced, G) : null;
 
   const mb = new MeshBuilder();
   const H = (ny - 1) * res;
@@ -163,7 +167,7 @@ export function buildSolid({ top, zBottom = 0, nx, ny, res, mask, tol = 0.01, mi
   const topV = new Int32Array(G * G).fill(-1);
   const botV = new Int32Array(G * G).fill(-1);
   const tv = (p) => { if (topV[p] < 0) { const [x, y] = xy(p); topV[p] = mb.vertex(x, y, terrain[p]); } return topV[p]; };
-  const bv = (p) => { if (botV[p] < 0) { const [x, y] = xy(p); botV[p] = mb.vertex(x, y, zBottom); } return botV[p]; };
+  const bv = (p) => { if (botV[p] < 0) { const [x, y] = xy(p); botV[p] = mb.vertex(x, y, bterrain ? bterrain[p] : zBottom); } return botV[p]; };
   // counter-clockwise seen from above (+Z) in world XY (grid rows run downwards)
   const ccw = (a, b, c) => {
     const ax = a % G, ay = -Math.floor(a / G), bx = b % G, by = -Math.floor(b / G), cx = c % G, cy = -Math.floor(c / G);
@@ -187,7 +191,8 @@ export function buildSolid({ top, zBottom = 0, nx, ny, res, mask, tol = 0.01, mi
     topTris++;
   });
   // bottom: only the forced outline subdivides, so the edge matches the top
-  rtinTriangles(G, (m) => errors[m] === Infinity, inside, (a, b, c) => {
+  const splitBottom = berrors ? (m) => berrors[m] > tol : (m) => errors[m] === Infinity;
+  rtinTriangles(G, splitBottom, inside, (a, b, c) => {
     if (ccw(a, b, c)) [b, c] = [c, b]; // facing down
     mb.tri(bv(a), bv(b), bv(c));
   });
@@ -202,6 +207,85 @@ export function buildSolid({ top, zBottom = 0, nx, ny, res, mask, tol = 0.01, mi
   const mesh = mb.finish();
   mesh.stats = { triangles: mesh.indices.length / 3, vertices: mb.n, topTriangles: topTris, wallEdges: walls };
   return mesh;
+}
+
+export // Distance (mm) from each solid cell to the nearest non-solid cell or grid edge.
+function edgeDistance(mask, nx, ny, res) {
+  const INF = 1e9, d = new Float32Array(nx * ny);
+  for (let k = 0; k < d.length; k++) d[k] = mask[k] ? INF : 0;
+  const a = 1, b = Math.SQRT2;
+  const at = (i, j) => (i < 0 || j < 0 || i >= nx || j >= ny ? 0 : d[j * nx + i]);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const k = j * nx + i;
+    if (!d[k]) continue;
+    d[k] = Math.min(d[k], at(i - 1, j) + a, at(i, j - 1) + a, at(i - 1, j - 1) + b, at(i + 1, j - 1) + b);
+  }
+  for (let j = ny - 1; j >= 0; j--) for (let i = nx - 1; i >= 0; i--) {
+    const k = j * nx + i;
+    if (!d[k]) continue;
+    d[k] = Math.min(d[k], at(i + 1, j) + a, at(i, j + 1) + a, at(i + 1, j + 1) + b, at(i - 1, j + 1) + b);
+  }
+  for (let k = 0; k < d.length; k++) d[k] *= res;
+  return d;
+}
+
+// Two-colour split: a base body below the split height and a top body above it.
+// p: { base, split (mm above the relief floor), sides: 'split'|'top'|'base', sideWidth, tol }
+export function twoColorBodies(H, mask, nx, ny, res, depth, p) {
+  const bodies = [];
+  const s = Math.min(depth - 0.05, Math.max(0.05, p.split));
+  // Side walls: 'split' keeps the colour change on the sides; 'top' or 'base' wraps
+  // that colour round the outline as a full-height skin `sideWidth` mm thick.
+  const sides = p.sides || 'split';
+  const dist = sides === 'split' ? null : edgeDistance(mask, nx, ny, res);
+  const skinW = Math.max(res, p.sideWidth || 0.8);
+  const inSkin = (k) => dist && dist[k] <= skinW;
+  // the other body reaches 1.5 samples into the skin (neighbours on a diagonal are
+  // 1.41 samples apart), so the two parts always overlap and never leave a hairline gap
+  const pastSkin = (k) => !dist || dist[k] > skinW - 1.5 * res;
+  const lowerTop = new Float32Array(nx * ny);
+  const upperTop = new Float32Array(nx * ny);
+  const upperBottom = new Float32Array(nx * ny);
+  const lowerMask = new Uint8Array(nx * ny);
+  const upperMask = new Uint8Array(nx * ny);
+  const colorMask = new Uint8Array(nx * ny); // 1 = top colour shows on the top face
+  let upperCount = 0;
+  for (let k = 0; k < H.length; k++) {
+    if (!mask[k]) continue;
+    const raised = H[k] > s + 0.02;
+    upperTop[k] = p.base + H[k];
+    upperBottom[k] = p.base + s;
+    lowerTop[k] = p.base + Math.min(H[k], s);
+    if (sides === 'top') {
+      if (pastSkin(k)) lowerMask[k] = 1;
+      if (raised || inSkin(k)) { upperMask[k] = 1; upperCount++; }
+      if (inSkin(k)) upperBottom[k] = 0;
+      colorMask[k] = raised || inSkin(k) ? 1 : 0;
+    } else if (sides === 'base') {
+      lowerMask[k] = 1;
+      if (inSkin(k)) lowerTop[k] = p.base + H[k];
+      if (raised && pastSkin(k)) { upperMask[k] = 1; upperCount++; }
+      colorMask[k] = raised && !inSkin(k) ? 1 : 0;
+    } else {
+      lowerMask[k] = 1;
+      if (raised) { upperMask[k] = 1; upperCount++; }
+      colorMask[k] = raised ? 1 : 0;
+    }
+  }
+  if (!upperCount) throw new Error('Nothing is above the split height; lower it.');
+  bodies.push({ name: 'Base color', mesh: buildSolid({ top: lowerTop, zBottom: 0, nx, ny, res, mask: lowerMask, tol: p.tol }) });
+  bodies.push({
+    name: 'Top color',
+    mesh: buildSolid({ top: upperTop, bottom: sides === 'top' ? upperBottom : null, zBottom: p.base + s, nx, ny, res, mask: upperMask, tol: p.tol }),
+  });
+  return {
+    bodies,
+    preview: upperTop,
+    colorMask,
+    colorChangeZ: sides === 'split' ? p.base + s : null,
+    colorChangeNote: sides === 'split' ? null
+      : 'The side skin runs the full height, so this model needs both extruders (no single-extruder color change).',
+  };
 }
 
 // ---------------------------------------------------------------- file writers

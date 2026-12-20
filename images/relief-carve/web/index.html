@@ -334,7 +334,17 @@
             <label>Base color<input type="color" id="pColA" value="#20232a"></label>
             <label>Top color<input type="color" id="pColB" value="#e8dcc4"></label>
           </div>
-          <p class="hint">Everything below the line prints in the base color, everything above in the top color.</p>
+          <div class="row2">
+            <label>Side walls
+              <select id="pSides">
+                <option value="split">Show the color change</option>
+                <option value="top">All top color</option>
+                <option value="base">All base color</option>
+              </select>
+            </label>
+            <label id="pSideWRow">Side skin (mm)<input type="number" id="pSideW" min="0.4" max="5" step="0.1" value="0.8"></label>
+          </div>
+          <p class="hint">Everything below the line prints in the base color, everything above in the top color. "All top/base color" wraps the sides in one color with a skin round the outline; a skin of at least two nozzle widths (0.8 mm for a 0.4 mm nozzle) prints cleanly, and shows as a thin outline on the top face.</p>
         </section>
 
         <button type="button" class="primary wide big" id="buildPrint" disabled>Build print model</button>

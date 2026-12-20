@@ -1,6 +1,6 @@
 // node tests/printmesh.test.mjs
 // Watertightness, orientation, accuracy and size of the 3D-print meshes.
-import { buildSolid, makeMask, meshSTL } from '../web/js/printmesh.js';
+import { buildSolid, makeMask, meshSTL, twoColorBodies } from '../web/js/printmesh.js';
 
 let failures = 0;
 const check = (ok, msg) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${msg}`); if (!ok) failures++; };
@@ -114,6 +114,46 @@ for (const tol of [0.01, 0.03]) {
   check(la.bad === 0 && ua.bad === 0, `two-color bodies watertight (${la.bad}, ${ua.bad})`);
   const diff = Math.abs(la.vol + ua.vol - sa.vol) / sa.vol;
   check(diff < 0.01, `two-color volumes add up: ${la.vol.toFixed(0)} + ${ua.vol.toFixed(0)} vs ${sa.vol.toFixed(0)} mm³ (${(diff * 100).toFixed(2)}%)`);
+}
+
+
+// two-color side walls: one color wrapped round the outline
+{
+  const bbox = (m) => {
+    const P = m.positions, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let v = 0; v < P.length; v += 3) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], P[v + k]); hi[k] = Math.max(hi[k], P[v + k]); }
+    return { lo, hi };
+  };
+  for (const shape of ['rect', 'circle']) {
+    const mask = makeMask(nx, ny, res, shape, null, shape === 'circle' ? { d: 4, margin: 3 } : null);
+    const single = analyse(buildSolid({ top, zBottom: 0, nx, ny, res, mask, tol: 0.01 }));
+    for (const sides of ['split', 'top', 'base']) {
+      const tc = twoColorBodies(H, mask, nx, ny, res, 6.5, { base, split: 1.2, sides, sideWidth: 0.8, tol: 0.01 });
+      const [A, B] = tc.bodies.map((b) => b.mesh);
+      const [a, b] = [analyse(A), analyse(B)];
+      check(a.bad === 0 && b.bad === 0 && a.vol > 0 && b.vol > 0, `${shape} sides=${sides}: both bodies watertight and outward (${a.bad}, ${b.bad})`);
+      const sum = a.vol + b.vol;
+      check(sum >= single.vol * 0.999 && sum <= single.vol * 1.03, `${shape} sides=${sides}: bodies fill the solid (${sum.toFixed(0)} vs ${single.vol.toFixed(0)} mm³, overlap ${(100 * (sum / single.vol - 1)).toFixed(2)}%)`);
+      const ba = bbox(A), bb = bbox(B);
+      if (sides === 'top') {
+        check(bb.lo[2] === 0 && ba.lo[0] > bb.lo[0] + 0.5, `${shape} top-color skin reaches the bed and wraps the base (base inset ${(ba.lo[0] - bb.lo[0]).toFixed(2)} mm)`);
+        check(tc.colorChangeZ === null, `${shape} side skin: no single-extruder change height offered`);
+      }
+      if (sides === 'base') {
+        // no top-colour vertex may sit inside the base-colour skin
+        const P = B.positions, W = (nx - 1) * res, Hh = (ny - 1) * res;
+        let minEdge = Infinity;
+        for (let v = 0; v < P.length; v += 3) {
+          const x = P[v], y = P[v + 1];
+          const e = shape === 'rect' ? Math.min(x, y, W - x, Hh - y)
+            : Math.min(W, Hh) / 2 - Math.hypot(x - W / 2, y - Hh / 2);
+          minEdge = Math.min(minEdge, e);
+        }
+        check(minEdge >= 0.8 - 2.5 * res, `${shape} base-color skin keeps the top color ${minEdge.toFixed(2)} mm from the outline`);
+      }
+      if (sides === 'split') check(Math.abs(tc.colorChangeZ - (base + 1.2)) < 1e-6, `${shape} split: change height ${tc.colorChangeZ} mm`);
+    }
+  }
 }
 
 // STL size
