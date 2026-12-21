@@ -47,6 +47,7 @@ i = s.get_inputs()[0]; o = s.get_outputs()[0]; print('input', i.name, i.type, i.
 x = np.random.RandomState(0).randn(1, 3, 252, 252).astype(np.float32); t = time.time(); \
 y = s.run(None, {i.name: x})[0]; print('check', y.shape, float(np.nanmin(y)), float(np.nanmax(y)), '%.1fs' % (time.time() - t)); \
 assert np.isfinite(y).mean() > 0.99 and y.size == 252 * 252" \
+ && chmod -R a+rX /out \
  && ls -la /out
 
 # ---------------------------------------------------------------- app
@@ -65,7 +66,7 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt \
  && chown 1000:1000 /data
 
 COPY --from=model-da2 /model.onnx /models/depth-anything-v2-small.onnx
-COPY --from=model-da3 /out/ /models/
+COPY --from=model-da3 --chmod=0644 /out/ /models/
 COPY server/ /app/server/
 COPY web/ /app/web/
 COPY --from=vendor /v/out/ /app/web/vendor/
