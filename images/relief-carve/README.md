@@ -18,9 +18,11 @@ Image → high-resolution CNC relief, packaged for umbrelOS (`maker-relief-carve
   (ball, V-bit, tapered ball nose; X, Y or X+Y raster), simulated result preview, and
   `.cnc` files with the same header Luban writes for the Artisan (`levelTwoCNCToolheadForSM2`,
   machine `A400`) so the touchscreen shows the thumbnail, size and time.
-- **3D printing**: relief prints, lithophanes (dark = thick, frame, optional mirror, backlit
-  preview) and two-color splits (base body + raised body for dual extrusion, plus the Z
-  height for a single-extruder filament change), optionally with the side walls wrapped in
+- **3D printing**: relief prints in 1-4 colours and lithophanes (dark = thick, frame,
+  optional mirror, backlit preview). Colours are height bands (each printed layer is one
+  colour, so an AMS only swaps at the change heights), exported as one STL per colour, a
+  3MF with every part in place, and a one-body STL plus the change heights for slicer
+  colour changes, optionally with the side walls wrapped in
   one color by a full-height skin. Rectangle, circle, oval or image-outline
   shapes, optional hanging hole. Meshes are watertight and adaptively simplified (RTIN, the
   scheme behind Mapbox's Martini) to a chosen tolerance; output as STL per body and a 3MF
@@ -63,8 +65,9 @@ app makes no outside requests.
 The tests simulate the material on the design grid and check that no move gouges the final
 surface, no rapid move touches remaining stock, the finish gets within tolerance, and the
 G-code header and moves read back correctly. The print mesh tests check that every shape is
-watertight with outward normals, matches the reference volume, stays within the mesh
-tolerance, and that the two-color bodies add up to the single solid.
+watertight and manifold with outward normals, matches the reference volume, stays within
+the mesh tolerance, and that 1-4 colour bodies stack without overlap and add up to the
+single solid (including a noisy surface that creates many single-corner contacts).
 
 ## Run without Umbrel
 

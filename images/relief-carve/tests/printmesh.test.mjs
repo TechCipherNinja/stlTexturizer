@@ -1,6 +1,6 @@
 // node tests/printmesh.test.mjs
 // Watertightness, orientation, accuracy and size of the 3D-print meshes.
-import { buildSolid, makeMask, meshSTL, twoColorBodies } from '../web/js/printmesh.js';
+import { buildSolid, makeMask, meshSTL, twoColorBodies, colorBodies } from '../web/js/printmesh.js';
 
 let failures = 0;
 const check = (ok, msg) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${msg}`); if (!ok) failures++; };
@@ -153,6 +153,60 @@ for (const tol of [0.01, 0.03]) {
       }
       if (sides === 'split') check(Math.abs(tc.colorChangeZ - (base + 1.2)) < 1e-6, `${shape} split: change height ${tc.colorChangeZ} mm`);
     }
+  }
+}
+
+
+// 1-4 colours by height (Bambu AMS etc.)
+{
+  const zr = (m) => { const P = m.positions; let lo = Infinity, hi = -Infinity; for (let v = 2; v < P.length; v += 3) { lo = Math.min(lo, P[v]); hi = Math.max(hi, P[v]); } return [lo, hi]; };
+  const mask = makeMask(nx, ny, res, 'circle', null, { d: 4, margin: 3 });
+  const single = analyse(buildSolid({ top, zBottom: 0, nx, ny, res, mask, tol: 0.01 }));
+  const depth = 6.5;
+  for (const N of [1, 2, 3, 4]) {
+    const splits = Array.from({ length: N - 1 }, (_, k) => ((k + 1) * 4.5) / N);
+    for (const sides of ['bands', ...Array.from({ length: N }, (_, c) => c)]) {
+      if (N === 1 && sides !== 'bands') continue;
+      const r = colorBodies(H, mask, nx, ny, res, depth, { base, splits, sides, sideWidth: 0.8, tol: 0.01 });
+      const stats = r.bodies.map((b) => analyse(b.mesh));
+      const vol = stats.reduce((v, a) => v + a.vol, 0);
+      const tag = `${N} colour${N > 1 ? 's' : ''}, sides=${sides}`;
+      check(r.bodies.length === N && stats.every((a) => a.bad === 0 && a.degenerate === 0 && a.vol > 0),
+        `${tag}: ${r.bodies.length} watertight bodies`);
+      check(vol >= single.vol * 0.998 && vol <= single.vol * 1.03,
+        `${tag}: bodies fill the solid (${(100 * (vol / single.vol - 1)).toFixed(2)}%)`);
+      if (sides === 'bands') {
+        // each layer is a single colour: the bodies' height ranges only touch
+        let ok = true;
+        r.bodies.forEach((b, c) => {
+          const [lo, hi] = zr(b.mesh);
+          if (c > 0 && Math.abs(lo - (base + splits[c - 1])) > 1e-4) ok = false;
+          if (c < N - 1 && hi > base + splits[c] + 1e-4) ok = false;
+        });
+        check(ok, `${tag}: colour bands stack without overlap (one colour per layer)`);
+        check(r.changeZs.length === N - 1 && r.changeZs.every((z, k) => Math.abs(z - (base + splits[k])) < 1e-6),
+          `${tag}: filament change heights ${r.changeZs.map((z) => z.toFixed(2)).join(', ') || 'none'}`);
+      } else {
+        const [lo] = zr(r.bodies[sides].mesh);
+        check(lo === 0 && r.changeZs.length === 0, `${tag}: the side colour reaches the bed`);
+      }
+    }
+  }
+}
+
+
+// pinch points: a noisy surface split into bands makes many shapes that touch at one corner
+{
+  let seed = 12345;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+  const n2x = 301, n2y = 241;
+  const Hn = new Float32Array(n2x * n2y);
+  for (let k = 0; k < Hn.length; k++) Hn[k] = rnd() * 6;
+  const mask = makeMask(n2x, n2y, 0.15, 'oval', null, null);
+  for (const sides of ['bands', 2]) {
+    const r = colorBodies(Hn, mask, n2x, n2y, 0.15, 6, { base: 1, splits: [1.5, 3, 4.5], sides, sideWidth: 0.8, tol: 0.01 });
+    const bad = r.bodies.map((b) => analyse(b.mesh).bad);
+    check(bad.every((v) => v === 0), `noisy 4-colour split (sides=${sides}): every body manifold (${bad.join(', ')} bad edges)`);
   }
 }
 

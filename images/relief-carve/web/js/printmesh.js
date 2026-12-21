@@ -113,6 +113,36 @@ function rtinTriangles(G, split, inside, emit) {
   rec(T, T, 0, 0, 0, T);
 }
 
+// A solid point whose 8 neighbours hold two or more separate solid arcs joins two parts
+// of the outline at a single corner (a "pinch"). Meshed as is, the side walls there share
+// one vertical edge four ways, which slicers report as non-manifold. Clearing such points
+// (repeated until none are left) changes the outline by at most a sample.
+const RING = [[1, 0], [1, -1], [0, -1], [-1, -1], [-1, 0], [-1, 1], [0, 1], [1, 1]];
+function removePinches(inside, G) {
+  for (let pass = 0; pass < 20; pass++) {
+    let changed = 0;
+    for (let j = 0; j < G; j++) {
+      for (let i = 0; i < G; i++) {
+        const p = j * G + i;
+        if (!inside[p]) continue;
+        const at = (k) => {
+          const ii = i + RING[k][0], jj = j + RING[k][1];
+          return ii >= 0 && jj >= 0 && ii < G && jj < G && inside[jj * G + ii] === 1;
+        };
+        let arcs = 0, prev = at(7), all = true;
+        for (let k = 0; k < 8; k++) {
+          const cur = at(k);
+          if (cur && !prev) arcs++;
+          if (!cur) all = false;
+          prev = cur;
+        }
+        if (!all && arcs > 1) { inside[p] = 0; changed++; }
+      }
+    }
+    if (!changed) return;
+  }
+}
+
 // ---------------------------------------------------------------- solids
 
 class MeshBuilder {
@@ -145,7 +175,8 @@ export function buildSolid({ top, zBottom = 0, bottom = null, nx, ny, res, mask,
     if (bterrain) bterrain[p] = bottom[src];
     count++;
   }
-  if (!count) throw new Error('Nothing to print: the outline is empty.');
+  removePinches(inside, G);
+  if (!count || !inside.some((v) => v)) throw new Error('Nothing to print: the outline is empty.');
   // outline band: inside points next to any outside point (or the grid edge)
   const forced = new Uint8Array(G * G);
   for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) {
@@ -229,63 +260,81 @@ function edgeDistance(mask, nx, ny, res) {
   return d;
 }
 
-// Two-colour split: a base body below the split height and a top body above it.
-// p: { base, split (mm above the relief floor), sides: 'split'|'top'|'base', sideWidth, tol }
-export function twoColorBodies(H, mask, nx, ny, res, depth, p) {
-  const bodies = [];
-  const s = Math.min(depth - 0.05, Math.max(0.05, p.split));
-  // Side walls: 'split' keeps the colour change on the sides; 'top' or 'base' wraps
-  // that colour round the outline as a full-height skin `sideWidth` mm thick.
-  const sides = p.sides || 'split';
-  const dist = sides === 'split' ? null : edgeDistance(mask, nx, ny, res);
-  const skinW = Math.max(res, p.sideWidth || 0.8);
-  const inSkin = (k) => dist && dist[k] <= skinW;
-  // the other body reaches 1.5 samples into the skin (neighbours on a diagonal are
-  // 1.41 samples apart), so the two parts always overlap and never leave a hairline gap
-  const pastSkin = (k) => !dist || dist[k] > skinW - 1.5 * res;
-  const lowerTop = new Float32Array(nx * ny);
-  const upperTop = new Float32Array(nx * ny);
-  const upperBottom = new Float32Array(nx * ny);
-  const lowerMask = new Uint8Array(nx * ny);
-  const upperMask = new Uint8Array(nx * ny);
-  const colorMask = new Uint8Array(nx * ny); // 1 = top colour shows on the top face
-  let upperCount = 0;
-  for (let k = 0; k < H.length; k++) {
-    if (!mask[k]) continue;
-    const raised = H[k] > s + 0.02;
-    upperTop[k] = p.base + H[k];
-    upperBottom[k] = p.base + s;
-    lowerTop[k] = p.base + Math.min(H[k], s);
-    if (sides === 'top') {
-      if (pastSkin(k)) lowerMask[k] = 1;
-      if (raised || inSkin(k)) { upperMask[k] = 1; upperCount++; }
-      if (inSkin(k)) upperBottom[k] = 0;
-      colorMask[k] = raised || inSkin(k) ? 1 : 0;
-    } else if (sides === 'base') {
-      lowerMask[k] = 1;
-      if (inSkin(k)) lowerTop[k] = p.base + H[k];
-      if (raised && pastSkin(k)) { upperMask[k] = 1; upperCount++; }
-      colorMask[k] = raised && !inSkin(k) ? 1 : 0;
-    } else {
-      lowerMask[k] = 1;
-      if (raised) { upperMask[k] = 1; upperCount++; }
-      colorMask[k] = raised ? 1 : 0;
-    }
+// Multi-colour split by height (1-4 colours, e.g. Bambu AMS or dual extrusion).
+// Colour c fills the height band between splits[c-1] and splits[c] (mm above the relief
+// floor); colour 0 also holds the base. Because each band is a horizontal slice, every
+// printed layer is a single colour and the printer only swaps filament at the change
+// heights.
+// p: { base, splits: [mm, ...] (colours - 1 values), sides: 'bands' | colour index,
+//      sideWidth, tol }
+// sides = colour index wraps that colour round the outline (and any hole) as a skin
+// `sideWidth` mm thick, full height. That puts two colours on most layers, so the
+// printer swaps filament on every layer: much slower, more purge.
+export function colorBodies(H, mask, nx, ny, res, depth, p) {
+  const splits = [];
+  for (const v of [...(p.splits || [])].sort((x, y) => x - y)) {
+    const s = Math.min(depth - 0.05, Math.max(0.05, v));
+    if (!splits.length || s > splits[splits.length - 1] + 0.05) splits.push(s);
   }
-  if (!upperCount) throw new Error('Nothing is above the split height; lower it.');
-  bodies.push({ name: 'Base color', mesh: buildSolid({ top: lowerTop, zBottom: 0, nx, ny, res, mask: lowerMask, tol: p.tol }) });
-  bodies.push({
-    name: 'Top color',
-    mesh: buildSolid({ top: upperTop, bottom: sides === 'top' ? upperBottom : null, zBottom: p.base + s, nx, ny, res, mask: upperMask, tol: p.tol }),
-  });
+  const N = splits.length + 1;
+  const lo = [-Infinity, ...splits], hi = [...splits, Infinity];
+  const skinColor = p.sides === 'bands' || p.sides == null || p.sides === '' ? -1
+    : Math.min(N - 1, Math.max(0, Number(p.sides)));
+  const dist = skinColor >= 0 ? edgeDistance(mask, nx, ny, res) : null;
+  const skinW = Math.max(res, p.sideWidth || 0.8);
+  const inSkin = (k) => dist !== null && dist[k] <= skinW;
+  // other colours reach 1.5 samples into the skin (diagonal neighbours are 1.41 samples
+  // apart), so the parts always overlap and never leave a hairline gap
+  const pastSkin = (k) => dist === null || dist[k] > skinW - 1.5 * res;
+  const band = (h) => { let c = 0; while (c < N - 1 && h > hi[c] + 0.02) c++; return c; };
+
+  const index = new Uint8Array(nx * ny);   // colour seen on the top face
+  const preview = new Float32Array(nx * ny);
+  for (let k = 0; k < H.length; k++) {
+    preview[k] = p.base + H[k];
+    if (mask[k]) index[k] = skinColor >= 0 && inSkin(k) ? skinColor : band(H[k]);
+  }
+  const bodies = [];
+  const skipped = [];
+  for (let c = 0; c < N; c++) {
+    const top = new Float32Array(nx * ny);
+    const m = new Uint8Array(nx * ny);
+    const bottom = c === skinColor && c > 0 ? new Float32Array(nx * ny) : null;
+    const zb = c === 0 ? 0 : p.base + lo[c];
+    let count = 0;
+    for (let k = 0; k < H.length; k++) {
+      if (!mask[k]) continue;
+      const h = H[k];
+      if (c === skinColor && inSkin(k)) {
+        m[k] = 1; top[k] = p.base + h; if (bottom) bottom[k] = 0; count++;
+        continue;
+      }
+      const present = c === 0 || h > lo[c] + 0.02;
+      if (present && (skinColor < 0 || c === skinColor || pastSkin(k))) {
+        m[k] = 1; top[k] = p.base + Math.min(h, hi[c]); if (bottom) bottom[k] = zb; count++;
+      }
+    }
+    if (!count) { skipped.push(c + 1); continue; }
+    bodies.push({
+      name: `Color ${c + 1}`, color: c,
+      mesh: buildSolid({ top, bottom, zBottom: zb, nx, ny, res, mask: m, tol: p.tol }),
+    });
+  }
   return {
     bodies,
-    preview: upperTop,
-    colorMask,
-    colorChangeZ: sides === 'split' ? p.base + s : null,
-    colorChangeNote: sides === 'split' ? null
-      : 'The side skin runs the full height, so this model needs both extruders (no single-extruder color change).',
+    preview,
+    colorIndex: index,
+    changeZs: skinColor < 0 ? splits.map((s) => p.base + s) : [],
+    skipped,
+    oneColorSides: skinColor >= 0,
   };
+}
+
+// Two colours (kept for older callers): sides 'split' | 'top' | 'base'.
+export function twoColorBodies(H, mask, nx, ny, res, depth, p) {
+  const sides = p.sides === 'top' ? 1 : p.sides === 'base' ? 0 : 'bands';
+  const r = colorBodies(H, mask, nx, ny, res, depth, { ...p, splits: [p.split], sides });
+  return { ...r, colorMask: r.colorIndex, colorChangeZ: r.changeZs[0] ?? null };
 }
 
 // ---------------------------------------------------------------- file writers

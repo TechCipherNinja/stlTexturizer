@@ -2,7 +2,7 @@
 import { buildRelief, resample } from './relief.js';
 import { planOperation, moveStats, originOffset, simulate, writeGcode, toolReach } from './toolpath.js';
 import { reliefSTL, grayPNG } from './export.js';
-import { buildSolid, makeMask, meshSTL, mesh3MF, edgeDistance, twoColorBodies } from './printmesh.js';
+import { buildSolid, makeMask, meshSTL, mesh3MF, edgeDistance, colorBodies } from './printmesh.js';
 import { buildRelief as buildHeights } from './relief.js';
 import { zipSync, strToU8 } from '../vendor/fflate.mjs';
 
@@ -10,6 +10,7 @@ let relief = null; // { H, nx, ny, res, depth }
 let lastOps = null;
 let lastSrc = null;   // { gray, alpha } on the relief grid
 let printBodies = null;
+let printSingle = null;   // one-body model for height-based colour changes
 
 const post = (msg, transfer) => self.postMessage(msg, transfer || []);
 
@@ -120,7 +121,8 @@ function doPrint(m) {
   const hole = p.hole ? { d: p.hole.d, margin: p.hole.margin } : null;
   const mask = makeMask(nx, ny, res, p.shape, lastSrc?.alpha, hole);
   const bodies = [];
-  let preview, previewSplit = null, litho = null, colorChangeZ = null, colorChangeNote = null;
+  let preview, colorIndex = null, litho = null, changeZs = [], oneColorSides = false, skipped = [];
+  printSingle = null;
 
   if (p.mode === 'litho') {
     const L = p.litho;
@@ -152,20 +154,31 @@ function doPrint(m) {
       img[o] = 255 * t; img[o + 1] = 236 * t; img[o + 2] = 200 * t; img[o + 3] = 255;
     }
     litho = { img, w, h: hgt };
-  } else if (p.mode === 'twocolor') {
-    progress(0.15, 'Meshing the two colors');
-    const tc = twoColorBodies(H, mask, nx, ny, res, depth, p);
-    bodies.push(...tc.bodies);
-    preview = tc.preview;
-    previewSplit = tc.colorMask;
-    colorChangeZ = tc.colorChangeZ;
-    colorChangeNote = tc.colorChangeNote;
   } else {
-    const top = new Float32Array(nx * ny);
-    for (let k = 0; k < top.length; k++) top[k] = p.base + H[k];
-    progress(0.2, 'Meshing the relief');
-    bodies.push({ name: 'Relief', mesh: buildSolid({ top, zBottom: 0, nx, ny, res, mask, tol: p.tol }) });
-    preview = top;
+    const colors = Math.max(1, Math.min(4, p.colors || 1));
+    if (colors > 1) {
+      progress(0.1, `Meshing ${colors} colors`);
+      const r = colorBodies(H, mask, nx, ny, res, depth, p);
+      bodies.push(...r.bodies);
+      preview = r.preview;
+      colorIndex = r.colorIndex;
+      changeZs = r.changeZs;
+      oneColorSides = r.oneColorSides;
+      skipped = r.skipped;
+      if (!oneColorSides) {
+        // the same shape as one body, for slicers' "change filament at height" instead
+        progress(0.85, 'Meshing the single-body version');
+        const top = new Float32Array(nx * ny);
+        for (let k = 0; k < top.length; k++) top[k] = p.base + H[k];
+        printSingle = { name: 'Relief (one body)', mesh: buildSolid({ top, zBottom: 0, nx, ny, res, mask, tol: p.tol }) };
+      }
+    } else {
+      const top = new Float32Array(nx * ny);
+      for (let k = 0; k < top.length; k++) top[k] = p.base + H[k];
+      progress(0.2, 'Meshing the relief');
+      bodies.push({ name: 'Relief', mesh: buildSolid({ top, zBottom: 0, nx, ny, res, mask, tol: p.tol }) });
+      preview = top;
+    }
   }
   printBodies = bodies;
   const out = preview.slice();
@@ -173,9 +186,11 @@ function doPrint(m) {
   for (let k = 0; k < out.length; k++) if (!mask[k]) out[k] = NaN;
   const transfer = [out.buffer];
   if (litho) transfer.push(litho.img.buffer);
+  if (colorIndex) transfer.push(colorIndex.buffer);
   post({
-    type: 'print', id: m.id, preview: out, previewSplit, litho, colorChangeZ, colorChangeNote,
-    bodies: bodies.map((b) => ({ name: b.name, ...b.mesh.stats, stlBytes: 84 + 50 * b.mesh.stats.triangles })),
+    type: 'print', id: m.id, preview: out, colorIndex, litho, changeZs, oneColorSides, skipped,
+    bodies: bodies.map((b) => ({ name: b.name, color: b.color ?? 0, ...b.mesh.stats, stlBytes: 84 + 50 * b.mesh.stats.triangles })),
+    single: printSingle ? { name: printSingle.name, stlBytes: 84 + 50 * printSingle.mesh.stats.triangles } : null,
     size: [(nx - 1) * res, (ny - 1) * res, out.reduce((a, v) => (v > a ? v : a), 0)],
   }, transfer);
 }
@@ -184,6 +199,9 @@ function doPrintFile(m) {
   if (!printBodies) throw new Error('Build the print model first.');
   let bytes;
   if (m.kind === '3mf') bytes = mesh3MF(printBodies, m.title || 'Relief Carve', strToU8, zipSync);
-  else bytes = meshSTL(printBodies[m.body].mesh, printBodies[m.body].name);
+  else if (m.kind === 'single') {
+    if (!printSingle) throw new Error('No single-body version for this model.');
+    bytes = meshSTL(printSingle.mesh, printSingle.name);
+  } else bytes = meshSTL(printBodies[m.body].mesh, printBodies[m.body].name);
   post({ type: 'file', id: m.id, bytes }, [bytes.buffer]);
 }
