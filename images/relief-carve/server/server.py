@@ -54,6 +54,8 @@ def run_job(job):
         job.update(state="done", result=depth.astype("<f4").tobytes(), width=w, height=h, info=info,
                    progress=1.0, label="Done")
     except Exception as e:  # bad image, model error, out of memory
+        import traceback
+        traceback.print_exc()
         job.update(state="error", error="Depth failed: %s" % e)
     job["finished"] = time.time()
 

@@ -51,7 +51,8 @@ d.rectangle((280, 200, 360, 280), fill=(90, 90, 90))
 b = io.BytesIO(); im.save(b, 'PNG'); sys.stdout.buffer.write(b.getvalue())" > "$WORK/t.png"
     for run in "da2 standard" "da3 standard" "da3 high" "da3 max"; do
       set -- $run
-      HDRS="$(curl -fsS --max-time 900 -D - -o "$WORK/d.bin" -X POST --data-binary @"$WORK/t.png" "http://localhost:8080/api/depth?model=$1&quality=$2&wait=1")"
+      HDRS="$(curl -sS --max-time 900 -D - -o "$WORK/d.bin" -X POST --data-binary @"$WORK/t.png" "http://localhost:8080/api/depth?model=$1&quality=$2&wait=1")"
+      if ! grep -q "^HTTP/1.[01] 200" <<<"$HDRS"; then echo "depth $1/$2 failed: $(head -c 600 "$WORK/d.bin")"; exit 1; fi
       W="$(grep -i '^x-width' <<<"$HDRS" | tr -dc 0-9)"; H="$(grep -i '^x-height' <<<"$HDRS" | tr -dc 0-9)"
       SIZE="$(stat -c %s "$WORK/d.bin")"
       echo "depth $1/$2: ${W}x${H}, $(grep -i '^x-seconds' <<<"$HDRS" | tr -d '\r') ($(nproc) CPUs)"
