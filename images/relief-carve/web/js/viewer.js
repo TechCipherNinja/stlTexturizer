@@ -58,7 +58,7 @@ export class Viewer {
   setColor(hex) { this.material.color.set(hex); }
 
   // grid: Float32 heights in mm (row 0 = top/max Y), spacing res. zOffset is added.
-  // split: { z | mask, a, b } colours vertices below/above z, or by a per-sample mask
+  // split: { index: Uint8 per sample, colors: [hex, ...] } colours the surface per sample
   showSurface(grid, nx, ny, res, zOffset = 0, frame = false, split = null) {
     const step = Math.max(1, Math.ceil(Math.max(nx, ny) / MAX_SIDE));
     const xs = [], ys = [];
@@ -92,13 +92,10 @@ export class Viewer {
     geo.computeVertexNormals();
     let material = this.material;
     if (split) {
-      const ca = new THREE.Color(split.a), cb = new THREE.Color(split.b);
+      const palette = split.colors.map((h) => new THREE.Color(h));
       const col = new Float32Array(mx * my * 3);
       for (let k = 0; k < mx * my; k++) {
-        const hi = split.mask
-          ? split.mask[ys[Math.floor(k / mx)] * nx + xs[k % mx]] === 1
-          : pos[k * 3 + 2] > split.z * this.exaggerate + 1e-4;
-        const c = hi ? cb : ca;
+        const c = palette[Math.min(palette.length - 1, split.index[ys[Math.floor(k / mx)] * nx + xs[k % mx]])];
         col[k * 3] = c.r; col[k * 3 + 1] = c.g; col[k * 3 + 2] = c.b;
       }
       geo.setAttribute('color', new THREE.BufferAttribute(col, 3));

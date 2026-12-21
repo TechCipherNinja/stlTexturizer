@@ -4,7 +4,7 @@ name: Relief Carve
 tagline: Turn any image into a relief to CNC carve or 3D print
 icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/icon.svg
 category: files
-version: "1.3.2"
+version: "1.4.0"
 port: 8733
 description: >-
   Relief Carve turns a photo, logo or drawing into a high-resolution 3D relief for CNC
@@ -21,9 +21,9 @@ description: >-
   bits, which are saved on your Umbrel. A simulated cut shows what each bit will leave.
 
 
-  Or 3D print it: a solid relief, a backlit lithophane, or a two-color split for the
-  Artisan's dual extruder (two aligned STLs plus a 3MF with both parts), optionally with
-  the sides wrapped in one color. Outlines can be
+  Or 3D print it: a solid relief in 1 to 4 colors (height bands for a dual extruder or a
+  Bambu AMS, as aligned STLs plus one 3MF with every part), optionally with the sides
+  wrapped in one color, or a backlit lithophane. Outlines can be
   a rectangle, circle, oval or the image's own outline, with an optional hanging hole, and
   meshes are simplified adaptively so detail stays sharp while files stay small.
 
@@ -45,8 +45,10 @@ gallery:
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-2.jpg
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-3.jpg
 releaseNotes: >-
-  Help popups: rest the pointer on any slider, box or button for 2 seconds to see what it
-  does. Turn them off with the Tips switch at the top.
+  Relief prints in 1, 2, 3 or 4 colors (height bands, made for a Bambu AMS or a dual
+  extruder), with a 3MF of all parts, a one-body STL plus the filament change heights,
+  and optional one-color sides. Also fixes non-manifold edges where two parts of a shape
+  touched at a single corner.
 dependencies: []
 path: ""
 defaultUsername: ""

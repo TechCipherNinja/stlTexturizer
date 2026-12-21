@@ -30,7 +30,7 @@ const state = {
   relief: null,      // { H, nx, ny, res, depth }
   toolpaths: null,   // { ops, sim, simNx, simNy }
   view: 'relief',
-  pmode: 'relief',   // 3D print mode: relief | litho | twocolor
+  pmode: 'relief',   // 3D print mode: relief (1-4 colours) | litho
   print: null,       // last built print model (stats + preview)
 };
 
@@ -90,7 +90,8 @@ const PERSIST = [
   'roughPlunge', 'roughRpm', 'finishOn', 'finishTool', 'finishStep', 'finishDir', 'finishStepdown',
   'finishFeed', 'finishPlunge', 'finishRpm', 'jog', 'endZ', 'spindleMode', 'dwell', 'theme', 'lockAspect',
   'pShape', 'pTol', 'pHole', 'pHoleD', 'pHoleM', 'pBase', 'lMin', 'lMax', 'lFrameW', 'lFrameT', 'lGamma',
-  'lSmooth', 'lMirror', 'pBase2', 'pSplit', 'pColA', 'pColB', 'pSides', 'pSideW', 'helpOn',
+  'lSmooth', 'lMirror', 'pColors', 'pSplit1', 'pSplit2', 'pSplit3', 'pCol1', 'pCol2', 'pCol3', 'pCol4',
+  'pSides', 'pSideW', 'helpOn',
 ];
 let saveTimer = 0;
 function collectSettings() {
@@ -105,6 +106,11 @@ function collectSettings() {
 }
 function applySettings(s) {
   if (s.pMode) state.pmode = s.pMode;
+  if (state.pmode === 'twocolor') { // settings from 1.2 and earlier
+    state.pmode = 'relief';
+    if (!s.pColors) s = { ...s, pColors: '2', pSplit1: s.pSplit, pCol1: s.pColA, pCol2: s.pColB,
+      pBase: s.pBase2 ?? s.pBase, pSides: s.pSides === 'top' ? '1' : s.pSides === 'base' ? '0' : 'bands' };
+  }
   for (const id of PERSIST) {
     if (!(id in s)) continue;
     const el = $(id);
@@ -147,7 +153,7 @@ function refreshView(frame = false) {
   const zTop = r.depth + num('topOffset');
   if (state.view === 'print' && state.print) {
     const pr = state.print;
-    const split = pr.previewSplit != null ? { mask: pr.previewSplit, a: $('pColA').value, b: $('pColB').value } : null;
+    const split = pr.colorIndex ? { index: pr.colorIndex, colors: ['pCol1', 'pCol2', 'pCol3', 'pCol4'].map((id) => $(id).value) } : null;
     viewer.showSurface(pr.preview, r.nx, r.ny, r.res, 0, frame, split);
     viewer.clearToolpaths();
     return;
@@ -760,8 +766,14 @@ async function downloadPNG() {
 const PRINT_HINTS = {
   relief: 'A solid relief with a flat back. With no bit in the way, a print keeps detail down to the nozzle width.',
   litho: 'A thin panel that shows the picture when light shines through it: dark areas are thick, bright areas thin.',
-  twocolor: 'Two matching bodies, one per color: the base below the split line and the raised parts above it.',
 };
+const COLOR_TIPS = [
+  'Bambu Studio + AMS: open the 3MF. It should come in as one object with a part per color (if asked, load it as a single object with multiple parts); give each part its AMS filament.',
+  'With "Show the color bands" every layer is a single color, so the AMS swaps only at the change heights: fast, with little purge. One-color sides put two colors on most layers and swap every layer (much slower, more waste).',
+  'Or skip the parts: print the one-body STL and add filament changes in the slicer at the heights listed above (Bambu Studio: right-click the layer slider at that height).',
+  'Artisan dual extruder (2 colors): import the color STLs into Luban, give each its own extruder, select both and use Align; or import the 3MF on its own.',
+  'Print face-up so each color change is a flat layer.',
+];
 const PRINT_TIPS = {
   relief: [
     'Easiest: print face-up. Smoothest: stand it on edge with a brim, so gentle slopes don\u2019t show contour steps.',
@@ -772,11 +784,6 @@ const PRINT_TIPS = {
     'Print it standing upright with a brim, in white PLA, at 100% infill and 0.1 mm layers.',
     'Slow the outer walls (about 30 mm/s); thickness differences are the picture.',
     'Light it from behind with an even, diffuse source a few centimetres away.',
-  ],
-  twocolor: [
-    'Artisan dual extruder: import both STLs into Luban, give each its own extruder, select both and use Align. Or import the 3MF on its own, which keeps both parts in place.',
-    'Single extruder: print the 3MF or Relief STL and pause to change filament at the height shown above.',
-    'Print face-up so the color change is a flat layer; a prime tower keeps the colors clean.',
   ],
 };
 
@@ -789,17 +796,54 @@ function setPrintMode(mode) {
   });
   $('pReliefBox').hidden = mode !== 'relief';
   $('pLithoBox').hidden = mode !== 'litho';
-  $('pTwoBox').hidden = mode !== 'twocolor';
   $('pmodeHint').textContent = PRINT_HINTS[mode];
+  updateColorUi();
+  invalidatePrint();
+}
+
+function showTips() {
   const ul = $('printTips');
   ul.innerHTML = '';
-  for (const t of PRINT_TIPS[mode]) { const li = document.createElement('li'); li.textContent = t; ul.appendChild(li); }
-  invalidatePrint();
+  const multi = state.pmode === 'relief' && Number($('pColors').value) > 1;
+  for (const t of multi ? COLOR_TIPS : PRINT_TIPS[state.pmode]) {
+    const li = document.createElement('li'); li.textContent = t; ul.appendChild(li);
+  }
+}
+
+// Show the controls for the chosen number of colours.
+function updateColorUi() {
+  const n = Number($('pColors').value) || 1;
+  $('pColorBox').hidden = n < 2;
+  document.querySelectorAll('#pColorBox [data-band]').forEach((el) => { el.hidden = Number(el.dataset.band) > n - 1; });
+  for (const o of $('pSides').options) {
+    const off = o.value !== 'bands' && Number(o.value) > n - 1;
+    o.hidden = off; o.disabled = off;
+  }
+  if ($('pSides').selectedOptions[0]?.disabled) $('pSides').value = 'bands';
+  $('pSideWRow').hidden = $('pSides').value === 'bands';
+  updateSplitLabel();
+  showTips();
+}
+
+// Keep change heights in order (each at least 2% of the depth above the one below).
+function orderSplits(changed) {
+  const ids = ['pSplit1', 'pSplit2', 'pSplit3'];
+  const v = ids.map((id) => num(id));
+  const k = ids.indexOf(changed);
+  for (let i = k + 1; i < 3; i++) v[i] = Math.max(v[i], v[i - 1] + 0.02);
+  for (let i = k - 1; i >= 0; i--) v[i] = Math.min(v[i], v[i + 1] - 0.02);
+  ids.forEach((id, i) => { $(id).value = Math.min(1, Math.max(0, v[i])); });
+}
+
+// Even spacing for a new colour count.
+function spreadSplits() {
+  const n = Number($('pColors').value) || 1;
+  for (let i = 1; i <= 3; i++) $(`pSplit${i}`).value = n > 1 && i < n ? (i / n).toFixed(3) : (0.95).toFixed(3);
 }
 
 function updateSplitLabel() {
   const depth = state.relief?.depth ?? num('depthMm');
-  $('o_pSplit').textContent = `${fmt(num('pSplit') * depth, 2)} mm`;
+  for (let i = 1; i <= 3; i++) $(`o_pSplit${i}`).textContent = `${fmt(num(`pSplit${i}`) * depth, 2)} mm`;
 }
 
 function invalidatePrint() {
@@ -819,8 +863,9 @@ function printParams() {
     shape: $('pShape').value,
     tol: Number($('pTol').value),
     hole: $('pHole').checked ? { d: num('pHoleD'), margin: num('pHoleM') } : null,
-    base: mode === 'twocolor' ? num('pBase2') : num('pBase'),
-    split: num('pSplit') * depth,
+    base: num('pBase'),
+    colors: Number($('pColors').value) || 1,
+    splits: [1, 2, 3].slice(0, (Number($('pColors').value) || 1) - 1).map((i) => num(`pSplit${i}`) * depth),
     sides: $('pSides').value,
     sideWidth: num('pSideW'),
     litho: {
@@ -871,7 +916,8 @@ function renderPrintResults() {
   const box = $('printResults');
   box.innerHTML = '';
   const base = safeName(state.imageName);
-  const modeName = { relief: 'relief', litho: 'lithophane', twocolor: 'two-color' }[pr.params.mode];
+  const nCol = pr.params.mode === 'relief' ? pr.params.colors : 1;
+  const modeName = pr.params.mode === 'litho' ? 'lithophane' : nCol > 1 ? `${nCol}-color` : 'relief';
   const div = document.createElement('div');
   div.className = 'result';
   const h = document.createElement('h3');
@@ -881,18 +927,13 @@ function renderPrintResults() {
   const tris = pr.bodies.reduce((n, b) => n + b.triangles, 0);
   meta.textContent = `${(tris / 1e6).toFixed(2)} M triangles · built in ${fmt(pr.ms / 1000, 1)} s`;
   div.append(h, meta);
-  if (pr.colorChangeZ != null) {
-    const p = document.createElement('p');
-    p.className = 'summary';
-    p.textContent = `Color change at Z = ${fmt(pr.colorChangeZ, 2)} mm. For a single extruder, pause at the first layer above this height.`;
-    div.appendChild(p);
+  const note = (text) => { const p = document.createElement('p'); p.className = 'summary'; p.textContent = text; div.appendChild(p); };
+  if (pr.changeZs?.length) {
+    note(`Filament changes at Z = ${pr.changeZs.map((z) => `${fmt(z, 2)} mm`).join(', ')} (bottom of each new color). ` +
+      'For height-based changes in the slicer, put each change at the first layer at or above that height.');
   }
-  if (pr.colorChangeNote) {
-    const p = document.createElement('p');
-    p.className = 'summary';
-    p.textContent = pr.colorChangeNote;
-    div.appendChild(p);
-  }
+  if (pr.oneColorSides) note('One-color sides: most layers have two colors, so the printer swaps filament every layer (slower, more purge).');
+  if (pr.skipped?.length) note(`Color ${pr.skipped.join(' and ')} ended up empty (no part of the relief reaches that band), so ${pr.skipped.length > 1 ? 'they are' : 'it is'} left out.`);
   const btns = document.createElement('div');
   btns.className = 'btns';
   pr.bodies.forEach((b, k) => {
@@ -901,14 +942,28 @@ function renderPrintResults() {
     btn.className = 'primary';
     const file = pr.bodies.length > 1 ? `${base}-${b.name.toLowerCase().replace(/\s+/g, '-')}.stl` : `${base}-${modeName}.stl`;
     btn.textContent = `${b.name} STL (${fmtBytes(b.stlBytes)})`;
+    if (pr.bodies.length > 1) {
+      const sw = document.createElement('span');
+      sw.className = 'swatch';
+      sw.style.background = $(`pCol${b.color + 1}`).value;
+      btn.prepend(sw);
+    }
     btn.onclick = () => printFile({ kind: 'stl', body: k }, file, 'model/stl');
     btns.appendChild(btn);
   });
   const b3 = document.createElement('button');
   b3.type = 'button';
-  b3.textContent = pr.bodies.length > 1 ? '3MF (both parts, aligned)' : '3MF';
+  b3.className = pr.bodies.length > 1 ? 'primary' : '';
+  b3.textContent = pr.bodies.length > 1 ? `3MF (all ${pr.bodies.length} colors, aligned)` : '3MF';
   b3.onclick = () => printFile({ kind: '3mf', title: `${state.imageName} ${modeName}` }, `${base}-${modeName}.3mf`, 'model/3mf');
   btns.appendChild(b3);
+  if (pr.single) {
+    const b1 = document.createElement('button');
+    b1.type = 'button';
+    b1.textContent = `One-body STL for slicer color changes (${fmtBytes(pr.single.stlBytes)})`;
+    b1.onclick = () => printFile({ kind: 'single' }, `${base}-one-body.stl`, 'model/stl');
+    btns.appendChild(b1);
+  }
   div.appendChild(btns);
   box.appendChild(div);
 
@@ -1050,11 +1105,16 @@ async function init() {
   });
   bindPrintRange('lGamma', '', 2);
   bindPrintRange('lSmooth', ' mm', 2);
-  $('pSplit').addEventListener('input', () => { updateSplitLabel(); invalidatePrint(); saveSettings(); });
+  for (const id of ['pSplit1', 'pSplit2', 'pSplit3']) {
+    $(id).addEventListener('input', () => { orderSplits(id); updateSplitLabel(); invalidatePrint(); saveSettings(); });
+  }
+  $('pColors').addEventListener('change', () => { spreadSplits(); updateColorUi(); });
   $('pHole').addEventListener('change', () => { $('pHoleRow').hidden = !$('pHole').checked; });
-  $('pSides').addEventListener('change', () => { $('pSideWRow').hidden = $('pSides').value === 'split'; });
-  $('pSideWRow').hidden = $('pSides').value === 'split';
-  for (const id of ['pColA', 'pColB']) $(id).addEventListener('input', () => { if (state.view === 'print') refreshView(); });
+  $('pSides').addEventListener('change', () => { $('pSideWRow').hidden = $('pSides').value === 'bands'; });
+  for (const id of ['pCol1', 'pCol2', 'pCol3', 'pCol4']) $(id).addEventListener('input', () => {
+    if (state.view === 'print') refreshView();
+    if (state.print) renderPrintResults();
+  });
   $('buildPrint').addEventListener('click', buildPrint);
   $('pHoleRow').hidden = !$('pHole').checked;
   setPrintMode(state.pmode);
