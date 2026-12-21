@@ -1,4 +1,5 @@
 import { Viewer } from './viewer.js';
+import { installHelp } from './help.js';
 import { gridSize, luminance, alphaMask } from './relief.js';
 import { stlTriangles } from './export.js';
 import {
@@ -89,7 +90,7 @@ const PERSIST = [
   'roughPlunge', 'roughRpm', 'finishOn', 'finishTool', 'finishStep', 'finishDir', 'finishStepdown',
   'finishFeed', 'finishPlunge', 'finishRpm', 'jog', 'endZ', 'spindleMode', 'dwell', 'theme', 'lockAspect',
   'pShape', 'pTol', 'pHole', 'pHoleD', 'pHoleM', 'pBase', 'lMin', 'lMax', 'lFrameW', 'lFrameT', 'lGamma',
-  'lSmooth', 'lMirror', 'pBase2', 'pSplit', 'pColA', 'pColB', 'pSides', 'pSideW',
+  'lSmooth', 'lMirror', 'pBase2', 'pSplit', 'pColA', 'pColB', 'pSides', 'pSideW', 'helpOn',
 ];
 let saveTimer = 0;
 function collectSettings() {
@@ -960,6 +961,8 @@ async function init() {
   await loadSettings();
   refreshToolSelects();
   applyTheme();
+  const helpUi = installHelp(() => $('helpOn').checked);
+  $('helpOn').addEventListener('change', () => { if (!$('helpOn').checked) helpUi.hide(); saveSettings(); });
 
   try {
     const h = await (await fetch('api/health')).json();
