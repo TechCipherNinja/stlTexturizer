@@ -39,17 +39,34 @@ for _ in $(seq 40); do
     echo "health: $HEALTH"
     grep -q '"depth": true' <<<"$HEALTH"                        || { echo "depth model missing"; exit 1; }
 
+    for m in da3 da2; do
+      grep -q "\"$m\": {\"available\": true" <<<"$HEALTH"          || { echo "model $m missing"; exit 1; }
+    done
+
     # real inference on a generated test image (a bright disc on black)
     docker run --rm --entrypoint python3 "$IMAGE" -c "
 from PIL import Image, ImageDraw; import io, sys
-im = Image.new('RGB', (320, 240)); ImageDraw.Draw(im).ellipse((80, 40, 240, 200), fill=(230, 230, 230))
+im = Image.new('RGB', (640, 480)); d = ImageDraw.Draw(im); d.ellipse((160, 80, 480, 400), fill=(230, 230, 230))
+d.rectangle((280, 200, 360, 280), fill=(90, 90, 90))
 b = io.BytesIO(); im.save(b, 'PNG'); sys.stdout.buffer.write(b.getvalue())" > "$WORK/t.png"
-    HDRS="$(curl -fsS -D - -o "$WORK/d.bin" -X POST --data-binary @"$WORK/t.png" 'http://localhost:8080/api/depth?size=266')"
-    W="$(grep -i '^x-width' <<<"$HDRS" | tr -dc 0-9)"; H="$(grep -i '^x-height' <<<"$HDRS" | tr -dc 0-9)"
-    SIZE="$(stat -c %s "$WORK/d.bin")"
-    echo "depth: ${W}x${H}, $SIZE bytes, $(grep -i '^x-seconds' <<<"$HDRS")"
-    [ "$SIZE" -eq $((W * H * 4)) ] && [ "$W" -gt 0 ]           || { echo "bad depth output"; exit 1; }
-
+    for run in "da2 standard" "da3 standard" "da3 high" "da3 max"; do
+      set -- $run
+      HDRS="$(curl -fsS --max-time 900 -D - -o "$WORK/d.bin" -X POST --data-binary @"$WORK/t.png" "http://localhost:8080/api/depth?model=$1&quality=$2&wait=1")"
+      W="$(grep -i '^x-width' <<<"$HDRS" | tr -dc 0-9)"; H="$(grep -i '^x-height' <<<"$HDRS" | tr -dc 0-9)"
+      SIZE="$(stat -c %s "$WORK/d.bin")"
+      echo "depth $1/$2: ${W}x${H}, $(grep -i '^x-seconds' <<<"$HDRS" | tr -d '\r') ($(nproc) CPUs)"
+      [ "$SIZE" -eq $((W * H * 4)) ] && [ "$W" -gt 0 ]           || { echo "bad depth output"; exit 1; }
+      python3 - "$WORK/d.bin" "$W" "$H" <<'PY'
+import sys, struct, math
+w, h = int(sys.argv[2]), int(sys.argv[3])
+data = open(sys.argv[1], 'rb').read()
+v = struct.unpack('<%df' % (w * h), data)
+c = v[(h // 2) * w + w // 2]; corner = v[5 * w + 5]
+assert all(math.isfinite(x) for x in v[:: max(1, len(v) // 5000)]), 'non-finite depth'
+print('  centre %.2f, corner %.2f' % (c, corner))
+print('  (disc nearer than background: %s)' % (c > corner))
+PY
+    done
     # bit library persists to the data volume (as uid 1000)
     curl -fsS -X PUT -H 'Content-Type: application/json' \
       --data '[{"id":"custom-x","custom":true,"name":"Test bit","type":"ball","diameter":1}]' \

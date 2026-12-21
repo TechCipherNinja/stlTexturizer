@@ -2,8 +2,14 @@
 
 Image → high-resolution CNC relief, packaged for umbrelOS (`maker-relief-carve`, port 8733).
 
-- **Height from brightness** (logos, line art) or **AI depth** (photos) using
-  Depth Anything V2 Small (Apache-2.0) running on the Umbrel's CPU.
+- **Height from brightness** (logos, line art) or **AI depth** (photos) on the Umbrel's
+  CPU: Depth Anything 3 Mono-Large (best) or Depth Anything V2 Small (fast), both
+  Apache-2.0. Detail levels: *Standard* (one pass), *High* (larger pass averaged with its
+  mirror image) and *Max* (High plus overlapping 518 px close-up tiles, each fitted to the
+  whole-image depth and merged as fine detail only, so tiles never bend the big shapes).
+- **Bas-relief compression**: slopes are compressed logarithmically (and the steepest
+  cliffs optionally capped) and the height map is rebuilt with a multigrid Poisson solver,
+  so fine detail keeps its height while big depth jumps shrink.
 - **Shape controls**: depth, invert, background cutoff, height curve, smoothing, sharpen,
   fine photo detail, flat frame rim, transparency as floor.
 - **Fusion 360 / other CAM**: watertight binary STL (adjustable mesh spacing and base) and
@@ -26,8 +32,9 @@ Image → high-resolution CNC relief, packaged for umbrelOS (`maker-relief-carve
 
 | Part | Where it runs |
 |---|---|
-| `server/server.py` | Python stdlib HTTP server: static files, `POST /api/depth`, `GET/PUT /api/tools`, `GET/PUT /api/settings`, `GET /api/health` |
-| `server/depth.py` | ONNX Runtime (CPU) inference, ImageNet normalisation, sides rounded to multiples of 14 |
+| `server/server.py` | Python stdlib HTTP server: static files, depth jobs (`POST /api/depth?model=&quality=`, `GET /api/depth/<id>`, `GET /api/depth/<id>/result`; `&wait=1` for a direct answer), `GET/PUT /api/tools`, `GET/PUT /api/settings`, `GET /api/health` |
+| `server/depth.py` | ONNX Runtime (CPU) inference, quality presets, mirror averaging, tiled detail merge |
+| `server/fp16_to_fp32.py` | Build-time conversion of the fp16 DA3 export to fp32 for CPU inference |
 | `web/js/relief.js` | Height-map pipeline (browser worker) |
 | `web/js/toolpath.js` | Drop-cutter on the height grid for flat / ball / V / tapered ball profiles, raster roughing and finishing, staircase handling at steep walls, G-code writer, cut simulation |
 | `web/js/export.js` | STL and 16-bit PNG writers |
@@ -50,6 +57,8 @@ app makes no outside requests.
 
     node tests/toolpath.test.mjs
     node tests/printmesh.test.mjs
+    node tests/relief.test.mjs
+    python3 tests/test_depth.py      # numpy, pillow, onnx, onnxruntime
 
 The tests simulate the material on the design grid and check that no move gouges the final
 surface, no rapid move touches remaining stock, the finish gets within tolerance, and the
@@ -61,3 +70,13 @@ tolerance, and that the two-color bodies add up to the single solid.
 
     docker build -t relief-carve images/relief-carve
     docker run --rm -p 8080:8080 -v "$PWD/rc-data:/data" relief-carve    # http://localhost:8080
+
+## Models and licences
+
+| Model | Licence | Source |
+|---|---|---|
+| Depth Anything 3 Mono-Large | Apache-2.0 (ByteDance) | fp16 ONNX export `Jens-Duttke/Depth-Anything-3-MONO-ONNX` (Apache-2.0), converted to fp32 at build time |
+| Depth Anything V2 Small | Apache-2.0 | `onnx-community/depth-anything-v2-small` |
+
+Both allow commercial use of what you make. (DA3 Large/Giant and DA2 Base/Large are
+non-commercial and are not included.)

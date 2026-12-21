@@ -60,15 +60,21 @@
         <p class="hint" id="sourceHint">Bright = high, dark = low. Best for logos, line art and images made for carving.</p>
         <div id="aiBox" hidden>
           <div class="row2">
-            <label>AI detail
-              <select id="aiSize">
-                <option value="518">Standard (fast)</option>
-                <option value="770" selected>High</option>
-                <option value="1036">Max (slow)</option>
+            <label>Model
+              <select id="aiModel">
+                <option value="da3">DA3 Large (best)</option>
+                <option value="da2">DA2 Small (fast)</option>
               </select>
             </label>
-            <button type="button" id="runAi" class="primary self-end">Run AI depth</button>
+            <label>Detail
+              <select id="aiQuality">
+                <option value="standard">Standard</option>
+                <option value="high" selected>High</option>
+                <option value="max">Max (tiles)</option>
+              </select>
+            </label>
           </div>
+          <button type="button" id="runAi" class="primary wide">Run AI depth</button>
           <p class="hint" id="aiStatus"></p>
         </div>
       </section>
@@ -77,6 +83,11 @@
         <h2>4 · Shape</h2>
         <label>Relief depth <output id="o_depthMm"></output>
           <input type="range" id="depthMm" min="0.5" max="30" step="0.1" value="6"></label>
+        <label>Relief compression <output id="o_compress"></output>
+          <input type="range" id="compress" min="0" max="1" step="0.01" value="0"></label>
+        <label>Soften cliffs <output id="o_cliffs"></output>
+          <input type="range" id="cliffs" min="0" max="1" step="0.01" value="0"></label>
+        <p class="hint">Compression squeezes big depth jumps so fine detail gets more of the relief depth, the classic bas-relief look. Start around 0.4–0.6 for photos.</p>
         <label class="check"><input type="checkbox" id="invert"> Invert (dark = high)</label>
         <label>Background cutoff <output id="o_background"></output>
           <input type="range" id="background" min="0" max="0.9" step="0.01" value="0"></label>
