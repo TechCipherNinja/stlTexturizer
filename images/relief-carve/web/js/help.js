@@ -2,7 +2,7 @@
 // appears. Texts are keyed by element id; the popup attaches to the control's label so
 // hovering the label text or the slider both work. A "Tips" switch turns it off.
 
-export const HELP_DELAY = 5000;
+export const HELP_DELAY = 2000;
 
 export const HELP = {
   // ---- image and size
