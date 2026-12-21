@@ -4,7 +4,7 @@ name: Relief Carve
 tagline: Turn any image into a relief to CNC carve or 3D print
 icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/icon.svg
 category: files
-version: "1.2.0"
+version: "1.3.0"
 port: 8733
 description: >-
   Relief Carve turns a photo, logo or drawing into a high-resolution 3D relief for CNC
@@ -28,7 +28,10 @@ description: >-
   meshes are simplified adaptively so detail stays sharp while files stay small.
 
 
-  The AI depth model (Depth Anything V2 Small, Apache-2.0) runs on your Umbrel's CPU.
+  The AI depth models (Depth Anything 3 Mono-Large and Depth Anything V2 Small, both
+  Apache-2.0) run on your Umbrel's CPU. Max detail adds overlapping close-up passes for
+  the finest detail, and bas-relief compression keeps that detail visible in a shallow
+  relief.
   Everything else runs in your browser, and every library is bundled, so it works with
   no internet access.
 developer: TechCipherNinja
@@ -42,8 +45,9 @@ gallery:
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-2.jpg
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-3.jpg
 releaseNotes: >-
-  Two-color prints can now wrap the side walls in one color (top or base) with an
-  adjustable skin, instead of showing the color change on the sides. Off by default.
+  Much better reliefs from photos: Depth Anything 3 Mono-Large, a Max detail mode that
+  merges close-up tiles into the whole-image depth, mirror averaging, and new relief
+  compression and cliff-softening controls. Depth runs as a background job with progress.
 dependencies: []
 path: ""
 defaultUsername: ""

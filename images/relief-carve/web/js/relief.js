@@ -108,6 +108,139 @@ export function blur(a, nx, ny, sigma) {
   return cur;
 }
 
+// ---------------------------------------------------------------- bas-relief compression
+//
+// Reliefs look best when big depth jumps (a face against the background, a nose against
+// a cheek) are squeezed while small surface detail keeps its height. That is done on the
+// slopes rather than the heights: every slope is compressed (small slopes almost
+// unchanged, large ones logarithmically), very steep "cliffs" can be capped, and the
+// height map is rebuilt from the new slopes by solving a Poisson equation.
+
+// Neumann Laplacian residual r = f - L u (L u = sum over in-grid neighbours of u_n - u).
+function residual(u, f, nx, ny, r) {
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = j * nx + i, c = u[k];
+      let s = 0;
+      if (i > 0) s += u[k - 1] - c;
+      if (i < nx - 1) s += u[k + 1] - c;
+      if (j > 0) s += u[k - nx] - c;
+      if (j < ny - 1) s += u[k + nx] - c;
+      r[k] = f[k] - s;
+    }
+  }
+}
+
+// Red-black Gauss-Seidel sweeps.
+function smooth(u, f, nx, ny, sweeps) {
+  for (let it = 0; it < sweeps; it++) {
+    for (let color = 0; color < 2; color++) {
+      for (let j = 0; j < ny; j++) {
+        for (let i = (j + color) & 1; i < nx; i += 2) {
+          const k = j * nx + i;
+          let s = 0, n = 0;
+          if (i > 0) { s += u[k - 1]; n++; }
+          if (i < nx - 1) { s += u[k + 1]; n++; }
+          if (j > 0) { s += u[k - nx]; n++; }
+          if (j < ny - 1) { s += u[k + nx]; n++; }
+          if (n) u[k] = (s - f[k]) / n;
+        }
+      }
+    }
+  }
+}
+
+function vcycle(u, f, nx, ny) {
+  if (nx <= 4 || ny <= 4) { smooth(u, f, nx, ny, 60); return; }
+  smooth(u, f, nx, ny, 2);
+  const r = new Float32Array(nx * ny);
+  residual(u, f, nx, ny, r);
+  const cx = Math.ceil(nx / 2), cy = Math.ceil(ny / 2);
+  // restriction: mean of each 2x2 block, scaled for the coarser spacing (x4)
+  const fc = new Float32Array(cx * cy);
+  for (let J = 0; J < cy; J++) for (let I = 0; I < cx; I++) {
+    let s = 0, n = 0;
+    for (let dj = 0; dj < 2; dj++) for (let di = 0; di < 2; di++) {
+      const i = 2 * I + di, j = 2 * J + dj;
+      if (i < nx && j < ny) { s += r[j * nx + i]; n++; }
+    }
+    fc[J * cx + I] = s; // sum of children = mean * 4
+  }
+  // keep the coarse problem solvable (Neumann: right-hand side must sum to zero)
+  let mean = 0;
+  for (let k = 0; k < fc.length; k++) mean += fc[k];
+  mean /= fc.length;
+  for (let k = 0; k < fc.length; k++) fc[k] -= mean;
+  const ec = new Float32Array(cx * cy);
+  vcycle(ec, fc, cx, cy);
+  // prolongation: bilinear (cell-centred)
+  for (let j = 0; j < ny; j++) {
+    const fy = (j - 0.5) / 2;
+    let J0 = Math.floor(fy); const ty = fy - J0;
+    const J1 = Math.min(cy - 1, J0 + 1); J0 = Math.max(0, J0);
+    for (let i = 0; i < nx; i++) {
+      const fx = (i - 0.5) / 2;
+      let I0 = Math.floor(fx); const tx = fx - I0;
+      const I1 = Math.min(cx - 1, I0 + 1); I0 = Math.max(0, I0);
+      const a = ec[J0 * cx + I0] + (ec[J0 * cx + I1] - ec[J0 * cx + I0]) * tx;
+      const b = ec[J1 * cx + I0] + (ec[J1 * cx + I1] - ec[J1 * cx + I0]) * tx;
+      u[j * nx + i] += a + (b - a) * ty;
+    }
+  }
+  smooth(u, f, nx, ny, 2);
+}
+
+// Solve L u = f (Neumann). u holds the starting guess and receives the answer.
+export function poissonSolve(f, nx, ny, u, cycles = 10) {
+  for (let c = 0; c < cycles; c++) vcycle(u, f, nx, ny);
+  return u;
+}
+
+// Compress a 0..1 height map. amount 0..1: how strongly large slopes are squeezed.
+// cliffs 0..1: caps the steepest jumps (0 = off, 1 = strongest).
+export function compressRelief(v, nx, ny, amount, cliffs) {
+  if (!(amount > 0) && !(cliffs > 0)) return v;
+  const n = nx * ny;
+  const gx = new Float32Array(n), gy = new Float32Array(n);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const k = j * nx + i;
+    gx[k] = i < nx - 1 ? v[k + 1] - v[k] : 0;
+    gy[k] = j < ny - 1 ? v[k + nx] - v[k] : 0;
+  }
+  // reference slope: 95th percentile of the non-flat slopes
+  const mags = [];
+  const step = Math.max(1, Math.floor(n / 200000));
+  for (let k = 0; k < n; k += step) {
+    const m = Math.hypot(gx[k], gy[k]);
+    if (m > 1e-6) mags.push(m);
+  }
+  if (!mags.length) return v;
+  mags.sort((a, b) => a - b);
+  const ref = mags[Math.floor(mags.length * 0.95)] || mags[mags.length - 1];
+  const beta = Math.expm1(4 * Math.max(0, amount));
+  const cap = cliffs > 0 ? 20 * Math.pow(1.5 / 20, Math.min(1, cliffs)) : Infinity;
+  for (let k = 0; k < n; k++) {
+    const m = Math.hypot(gx[k], gy[k]);
+    if (m < 1e-9) continue;
+    const s = m / ref;
+    let s2 = beta > 1e-6 ? Math.log1p(beta * s) / beta : s;
+    if (s2 > cap) s2 = cap;
+    const f = s2 / s;
+    gx[k] *= f; gy[k] *= f;
+  }
+  // divergence of the new slopes
+  const div = new Float32Array(n);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const k = j * nx + i;
+    div[k] = gx[k] - (i > 0 ? gx[k - 1] : 0) + gy[k] - (j > 0 ? gy[k - nx] : 0);
+  }
+  const u = Float32Array.from(v);
+  poissonSolve(div, nx, ny, u, 10);
+  return normalize(u, 0.05, 99.95);
+}
+
+let compressCache = { key: null, v: null };
+
 export const DEFAULT_RELIEF = {
   source: 'gray',        // 'gray' | 'depth'
   invert: false,
@@ -120,6 +253,8 @@ export const DEFAULT_RELIEF = {
   gamma: 1,              // >1 pushes mid heights down, <1 lifts them
   depthMm: 6,            // relief depth: floor to top
   frameMm: 0,            // flat rim at full height around the edge
+  compress: 0,           // 0..1 bas-relief compression of large depth jumps
+  cliffs: 0,             // 0..1 cap on the steepest jumps
 };
 
 // src: { gray: Float32 (nx*ny, 0..1 luminance), depth?: Float32 (nx*ny), alpha?: Float32 }
@@ -138,6 +273,15 @@ export function buildRelief(src, nx, ny, res, opt) {
   if (o.sharpen > 0) {
     const low = blur(v, nx, ny, 0.6 / res + 1);
     for (let i = 0; i < v.length; i++) v[i] += (v[i] - low[i]) * o.sharpen;
+  }
+  if (o.compress > 0 || o.cliffs > 0) {
+    // the slow part: reuse the last result when only later steps changed
+    const key = `${o.srcKey}|${nx}|${ny}|${o.source}|${o.invert}|${o.photoDetail}|${o.detailMm}|${o.sharpen}|${o.compress}|${o.cliffs}`;
+    if (o.srcKey != null && compressCache.key === key) v = Float32Array.from(compressCache.v);
+    else {
+      v = compressRelief(v, nx, ny, o.compress, o.cliffs);
+      compressCache = { key, v: Float32Array.from(v) };
+    }
   }
   if (o.smoothMm > 0) v = blur(v, nx, ny, o.smoothMm / res);
 

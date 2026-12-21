@@ -22,7 +22,10 @@ const state = {
   imageBlob: null,   // what we send to the depth model
   imageName: 'relief',
   source: 'gray',
-  depth: null,       // { data, w, h, size }
+  depth: null,       // { data, w, h, model, quality, image, seconds }
+  imageId: 0,        // bumps when a new image loads (for the compression cache)
+  depthId: 0,
+  models: {},
   relief: null,      // { H, nx, ny, res, depth }
   toolpaths: null,   // { ops, sim, simNx, simNy }
   view: 'relief',
@@ -80,7 +83,7 @@ const num = (id) => parseFloat($(id).value);
 
 // ------------------------------------------------------------------ settings persistence
 const PERSIST = [
-  'widthMm', 'res', 'aiSize', 'depthMm', 'invert', 'background', 'gamma', 'smoothMm', 'sharpen',
+  'widthMm', 'res', 'aiModel', 'aiQuality', 'depthMm', 'compress', 'cliffs', 'invert', 'background', 'gamma', 'smoothMm', 'sharpen',
   'photoDetail', 'frameMm', 'useAlpha', 'stlBase', 'material', 'origin', 'topOffset', 'safeZ',
   'edges', 'roughOn', 'roughTool', 'roughStepPct', 'roughStepdown', 'roughAllow', 'roughFeed',
   'roughPlunge', 'roughRpm', 'finishOn', 'finishTool', 'finishStep', 'finishDir', 'finishStepdown',
@@ -176,6 +179,7 @@ async function loadImage(file) {
     return;
   }
   state.image = bmp;
+  state.imageId++;
   state.imageName = file.name || 'pasted';
   state.depth = null;
   state.imageBlob = await shrinkForModel(bmp, file);
@@ -260,38 +264,70 @@ function setSource(src) {
   if (src === 'depth' && state.image && !depthMatches()) runDepth();
   else scheduleRelief();
 }
-const depthMatches = () => state.depth && state.depth.size === Number($('aiSize').value) && state.depth.image === state.image;
+const depthMatches = () => state.depth && state.depth.image === state.image && state.depth.model === $('aiModel').value && state.depth.quality === $('aiQuality').value;
 
 function updateAiStatus(text) {
   const btn = $('runAi');
-  btn.disabled = !state.image || !state.depthAvailable;
-  if (!state.depthAvailable) { $('aiStatus').textContent = 'The AI depth model is not installed on this server.'; return; }
+  btn.disabled = !state.image || !state.depthAvailable || state.depthBusy;
+  if (!state.depthAvailable) { $('aiStatus').textContent = 'No AI depth model is installed on this server.'; return; }
   if (text) { $('aiStatus').textContent = text; return; }
-  $('aiStatus').textContent = depthMatches() ? `Depth ready (${state.depth.w} × ${state.depth.h}, ${state.depth.seconds} s).` : (state.image ? 'Runs on your Umbrel. High takes about 5–40 s depending on its CPU.' : 'Load an image first.');
+  if (depthMatches()) {
+    $('aiStatus').textContent = `Depth ready: ${state.depth.w} × ${state.depth.h}, ${state.depth.seconds} s on your Umbrel.`;
+    return;
+  }
+  const q = $('aiQuality').value, m = $('aiModel').value;
+  const hint = {
+    standard: 'one pass (fastest)',
+    high: 'one larger pass, averaged with its mirror image',
+    max: 'whole image plus overlapping close-up tiles for the finest detail (slowest: about 5–15× Standard)',
+  }[q];
+  $('aiStatus').textContent = state.image ? `Runs on your Umbrel: ${hint}.${m === 'da3' ? ' Depth Anything 3 is the most detailed and also the slowest.' : ''}` : 'Load an image first.';
 }
 
 async function runDepth() {
-  if (!state.image || !state.depthAvailable) { updateAiStatus(); return; }
-  const size = Number($('aiSize').value);
-  $('runAi').disabled = true;
-  updateAiStatus('Estimating depth on your Umbrel…');
-  showProgress(0.15, 'AI depth: running the model on your Umbrel');
+  if (!state.image || !state.depthAvailable || state.depthBusy) { updateAiStatus(); return; }
+  const model = $('aiModel').value, quality = $('aiQuality').value;
+  const image = state.image;
+  state.depthBusy = true;
+  updateAiStatus('Sending the image to your Umbrel…');
+  showProgress(0.01, 'AI depth: uploading');
   const t0 = performance.now();
   try {
-    const r = await fetch(`api/depth?size=${size}`, { method: 'POST', body: state.imageBlob });
+    const r = await fetch(`api/depth?model=${model}&quality=${quality}`, { method: 'POST', body: state.imageBlob });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
-    const w = Number(r.headers.get('X-Width')), h = Number(r.headers.get('X-Height'));
-    const data = new Float32Array(await r.arrayBuffer());
+    const { job } = await r.json();
+    let st;
+    for (;;) {
+      await new Promise((res) => setTimeout(res, 700));
+      const s = await fetch(`api/depth/${job}`);
+      if (!s.ok) throw new Error((await s.json().catch(() => ({}))).error || `HTTP ${s.status}`);
+      st = await s.json();
+      const secs = Math.round((performance.now() - t0) / 1000);
+      const label = st.state === 'queued' ? 'waiting for the depth model' : st.label;
+      showProgress(Math.max(0.02, st.progress || 0), `AI depth: ${label} · ${secs} s`);
+      updateAiStatus(`Working: ${label} (${secs} s)…`);
+      if (st.state === 'done' || st.state === 'error') break;
+    }
+    if (st.state === 'error') throw new Error(st.error || 'failed');
+    const res = await fetch(`api/depth/${job}/result`);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+    const w = Number(res.headers.get('X-Width')), h = Number(res.headers.get('X-Height'));
+    const data = new Float32Array(await res.arrayBuffer());
     if (data.length !== w * h) throw new Error('Unexpected depth size');
-    state.depth = { data, w, h, size, image: state.image, seconds: fmt((performance.now() - t0) / 1000, 1) };
+    if (image !== state.image) return; // a new image arrived meanwhile
+    state.depth = { data, w, h, model, quality, image, seconds: fmt((performance.now() - t0) / 1000, 0) };
+    state.depthId++;
+    state.depthBusy = false;
     updateAiStatus();
     scheduleRelief(true);
   } catch (err) {
+    state.depthBusy = false;
     updateAiStatus(`AI depth failed: ${err.message}`);
     setStatus('AI depth failed', true);
   } finally {
+    state.depthBusy = false;
     showProgress(null);
-    $('runAi').disabled = !state.image;
+    $('runAi').disabled = !state.image || !state.depthAvailable;
   }
 }
 
@@ -324,6 +360,9 @@ function reliefOptions() {
     gamma: num('gamma'),
     depthMm: num('depthMm'),
     frameMm: num('frameMm'),
+    compress: num('compress'),
+    cliffs: num('cliffs'),
+    srcKey: `${state.imageId}|${state.depthId}|${state.source}`,
   };
 }
 
@@ -925,6 +964,15 @@ async function init() {
   try {
     const h = await (await fetch('api/health')).json();
     state.version = h.version; state.depthAvailable = !!h.depth;
+    state.models = h.models || {};
+    for (const o of $('aiModel').options) {
+      const m = state.models[o.value];
+      if (m && !m.available) { o.disabled = true; o.textContent += ' (not installed)'; }
+    }
+    if ($('aiModel').selectedOptions[0]?.disabled) {
+      const ok = [...$('aiModel').options].find((o) => !o.disabled);
+      if (ok) $('aiModel').value = ok.value;
+    }
     $('version').textContent = `v${h.version}`;
   } catch { state.depthAvailable = false; }
   updateAiStatus();
@@ -932,7 +980,7 @@ async function init() {
   const shows = [
     bindRange('depthMm', ' mm', 1), bindRange('background', '', 2), bindRange('gamma', '', 2),
     bindRange('smoothMm', ' mm', 2), bindRange('sharpen', '', 2), bindRange('photoDetail', '', 2),
-    bindRange('frameMm', ' mm', 1),
+    bindRange('frameMm', ' mm', 1), bindRange('compress', '', 2), bindRange('cliffs', '', 2),
   ];
   shows.forEach((s) => s());
   for (const id of ['invert', 'useAlpha']) $(id).addEventListener('change', () => { scheduleRelief(); saveSettings(); });
@@ -959,7 +1007,7 @@ async function init() {
 
   document.querySelectorAll('[data-source]').forEach((b) => b.addEventListener('click', () => setSource(b.dataset.source)));
   $('runAi').addEventListener('click', runDepth);
-  $('aiSize').addEventListener('change', () => { updateAiStatus(); saveSettings(); });
+  for (const id of ['aiModel', 'aiQuality']) $(id).addEventListener('change', () => { updateAiStatus(); saveSettings(); });
 
   // viewer controls
   document.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => { if (!b.disabled) setView(b.dataset.view); }));
