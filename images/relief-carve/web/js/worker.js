@@ -4,12 +4,15 @@ import { planOperation, moveStats, originOffset, simulate, writeGcode, toolReach
 import { reliefSTL, grayPNG } from './export.js';
 import { buildSolid, makeMask, meshSTL, mesh3MF, edgeDistance, colorBodies } from './printmesh.js';
 import { buildRelief as buildHeights } from './relief.js';
+import { parseSTL, poseBounds, modelGrid, heightMap, exactRelief } from './model.js';
 import { zipSync, strToU8 } from '../vendor/fflate.mjs';
 
 let relief = null; // { H, nx, ny, res, depth }
 let lastOps = null;
 let lastSrc = null;   // { gray, alpha, depth } on the relief grid
 let lastOpt = null;   // options the relief was built with
+let model = null;     // Float32Array of STL triangle corners
+let rawCache = { key: null, raw: null };
 let printBodies = null;
 let printSingle = null;   // one-body model for height-based colour changes
 
@@ -18,6 +21,8 @@ const post = (msg, transfer) => self.postMessage(msg, transfer || []);
 self.onmessage = async (e) => {
   const m = e.data;
   try {
+    if (m.type === 'model') return doModel(m);
+    if (m.type === 'pose') return doPose(m);
     if (m.type === 'relief') return doRelief(m);
     if (m.type === 'toolpaths') return doToolpaths(m);
     if (m.type === 'stl') return doSTL(m);
@@ -30,19 +35,62 @@ self.onmessage = async (e) => {
   }
 };
 
+// Load an STL. The page gets its own copy of the triangles for the 3D view.
+function doModel(m) {
+  const tris = parseSTL(m.buffer);
+  model = tris;
+  rawCache = { key: null, raw: null };
+  const copy = tris.slice();
+  post({ type: 'model', id: m.id, tris: copy, count: tris.length / 9, bounds: poseBounds(tris, m.pose) }, [copy.buffer]);
+}
+
+function doPose(m) {
+  if (!model) throw new Error('Load an STL first.');
+  post({ type: 'pose', id: m.id, bounds: poseBounds(model, m.pose) });
+}
+
+function doModelRelief(m) {
+  if (!model) throw new Error('Load an STL first.');
+  const { res, opt } = m, { pose, scale, margin, exact, limit } = m.model;
+  const bounds = poseBounds(model, pose);
+  const { nx, ny } = modelGrid(bounds.size, scale, margin, res);
+  if (nx * ny > 40e6) throw new Error('that size and resolution is too large; pick a coarser resolution');
+  const key = [pose, scale, margin, res].join('|');
+  if (rawCache.key !== key) rawCache = { key, raw: heightMap(model, pose, bounds, scale, nx, ny, res) };
+  const e = exactRelief(rawCache.raw, exact ? limit : 0, exact);
+  const gray = new Float32Array(e.H.length);
+  for (let k = 0; k < gray.length; k++) gray[k] = e.H[k] / e.depth;
+  const src = { gray, alpha: e.coverage };
+  opt.info = {};
+  let H = e.H, depth = e.depth, type = 'exact';
+  if (!exact) {
+    Object.assign(opt, { source: 'model', useAlpha: false, srcKey: `model|${m.model.id}|${key}` });
+    H = buildRelief(src, nx, ny, res, opt);
+    depth = opt.depthMm;
+    type = opt.reliefType || 'raised';
+  }
+  finishRelief(m, src, exact ? {} : opt, { H, nx, ny, res, depth, type }, opt.info);
+}
+
 function doRelief(m) {
+  relief = null; lastOps = null; printBodies = null; // never carve an old relief if this one fails
+  if (m.model) { doModelRelief(m); return; }
   const { nx, ny, res, opt } = m;
   const src = { gray: m.gray, alpha: m.alpha };
   if (m.depth) src.depth = resample(m.depth, m.dw, m.dh, nx, ny);
   opt.info = {};
   const H = buildRelief(src, nx, ny, res, opt);
-  relief = { H, nx, ny, res, depth: opt.depthMm, type: opt.reliefType || 'raised' };
+  finishRelief(m, src, opt, { H, nx, ny, res, depth: opt.depthMm, type: opt.reliefType || 'raised' }, opt.info);
+}
+
+function finishRelief(m, src, opt, r, info) {
+  relief = r;
   lastSrc = src;
   lastOpt = opt;
   lastOps = null;
   printBodies = null;
-  const copy = H.slice();
-  post({ type: 'relief', id: m.id, H: copy, nx, ny, res, info: opt.info }, [copy.buffer]);
+  const copy = r.H.slice();
+  post({ type: 'relief', id: m.id, H: copy, nx: r.nx, ny: r.ny, res: r.res, depth: r.depth, info }, [copy.buffer]);
 }
 
 function doToolpaths(m) {
@@ -61,7 +109,7 @@ function doToolpaths(m) {
     const notes = [
       `${op.label}: ${op.toolName}`,
       `Bit: ${op.toolDesc}`,
-      `Z0 = top of stock. Origin: ${m.job.origin}. Relief ${W.toFixed(1)} x ${Hh.toFixed(1)} mm, ${depth} mm deep.`,
+      `Z0 = top of stock. Origin: ${m.job.origin}. Relief ${W.toFixed(2)} x ${Hh.toFixed(2)} mm, ${+depth.toFixed(3)} mm deep.`,
       `Stepover ${plan.stepoverActual.toFixed(3)} mm, feed ${op.feed}, plunge ${op.plunge} mm/min, ${op.rpm} rpm.`,
     ];
     const gcode = writeGcode(plan.moves, {

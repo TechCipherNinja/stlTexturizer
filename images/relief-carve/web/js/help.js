@@ -6,7 +6,15 @@ export const HELP_DELAY = 2000;
 
 export const HELP = {
   // ---- image and size
-  drop: 'Load the picture to turn into a relief: drag it here, paste it (Ctrl/⌘+V) or click to browse. Photos, logos and drawings all work; PNGs with transparency can use the transparent areas as the floor.',
+  drop: 'Load a picture to turn into a relief, or an STL to carve: drag it here, paste a picture (Ctrl/⌘+V) or click to browse. Photos, logos and drawings all work; PNGs with transparency can use the transparent areas as the floor.',
+  modelSide: 'Which side of the model faces up, toward the bit. The names follow Fusion with Z up; if your part was drawn with Y up, its top is under Front.',
+  modelTurn: 'Turns the model a quarter turn on the machine bed, for example to run the long side along X.',
+  modelView: 'Shows the model in 3D. Drag it until you look straight at the side to carve, then press Carve from this view. Angles within 3° of square snap to square.',
+  modelUnits: 'STL files do not say which unit they use. Fusion exports the unit you pick in its export dialog. If the size looks 25.4 or 10 times off, change this.',
+  modelMargin: 'Clears this much extra space around the model, down to its lowest point. For Relief mode it becomes flat background around the subject.',
+  cutLimit: 'Stops the cut this far below the top of the model. Useful for carving only the face of a tall part. 0 carves the full depth.',
+  actualSize: 'Sets the model back to the size it was drawn.',
+  useView: 'Carves the side you are looking at right now.',
   widthMm: 'Finished width of the relief in millimetres. With "Keep image proportions" on, the height follows automatically.',
   heightMm: 'Finished height of the relief in millimetres. With "Keep image proportions" on, the width follows automatically.',
   lockAspect: 'Keeps width and height in the same ratio as the image so it isn\u2019t stretched.',
@@ -111,6 +119,9 @@ export const HELP = {
 
 // Controls without ids, by selector.
 export const HELP_SELECTORS = [
+  ['[data-mmode="exact"]', 'Carves the part as drawn: real size and real heights, with nothing smoothed or rescaled. For parts, jigs and finished relief models.'],
+  ['[data-mmode="relief"]', 'Flattens a full 3D model, such as a figure, into a relief of the depth you choose, with compression and soft edges.'],
+  ['[data-view="model"]', 'Shows the loaded STL so you can pick the side to carve.'],
   ['[data-source="gray"]', 'Heights from brightness: bright = high, dark = low. Best for logos, line art, text and images made for carving.'],
   ['[data-source="depth"]', 'Heights from an AI that estimates the real 3D shape of what\u2019s in the photo: near = high. Best for people, pets and objects.'],
   ['[data-view="relief"]', 'Shows the relief surface as designed.'],

@@ -24,13 +24,49 @@
     <!-- ============================================================ left: image + relief -->
     <aside class="panel" id="left">
       <section class="card">
-        <h2>1 · Image</h2>
+        <h2>1 · Image or 3D model</h2>
         <label class="drop" id="drop" tabindex="0">
-          <input type="file" id="file" accept="image/*" hidden>
+          <input type="file" id="file" accept="image/*,.stl,model/stl" hidden>
           <img id="thumb" alt="" hidden>
-          <span id="dropText">Drop an image here, paste one, or <u>browse</u></span>
+          <span id="dropText">Drop an image or STL here, paste an image, or <u>browse</u></span>
         </label>
         <p class="hint" id="imgInfo"></p>
+      </section>
+
+      <section class="card" id="modelBox" hidden>
+        <h2>3D model</h2>
+        <div class="seg" role="radiogroup" aria-label="Model mode">
+          <button type="button" data-mmode="exact" class="on" role="radio" aria-checked="true">Exact</button>
+          <button type="button" data-mmode="relief" role="radio" aria-checked="false">Relief</button>
+        </div>
+        <p class="hint" id="mmodeHint"></p>
+        <div class="row2">
+          <label>Side to carve
+            <select id="modelSide">
+              <option value="top">Top</option>
+              <option value="bottom">Bottom</option>
+              <option value="front">Front</option>
+              <option value="back">Back</option>
+              <option value="left">Left</option>
+              <option value="right">Right</option>
+              <option value="custom" disabled>Custom view</option>
+            </select>
+          </label>
+          <button type="button" id="modelTurn" class="self-end">Turn 90°</button>
+        </div>
+        <button type="button" id="modelView" class="wide">Pick an angle in 3D</button>
+        <div class="row2 gap">
+          <label>STL units
+            <select id="modelUnits">
+              <option value="1">mm</option>
+              <option value="10">cm</option>
+              <option value="25.4">inch</option>
+            </select>
+          </label>
+          <label>Space around (mm)<input type="number" id="modelMargin" min="0" max="100" step="1" value="0"></label>
+        </div>
+        <label id="cutLimitRow">Deepest cut (mm, 0 = full depth)<input type="number" id="cutLimit" min="0" max="100" step="0.5" value="0"></label>
+        <p class="hint" id="modelInfo"></p>
       </section>
 
       <section class="card">
@@ -49,10 +85,11 @@
             <option value="0.3">0.3 mm (fast draft)</option>
           </select>
         </label>
+        <button type="button" id="actualSize" class="wide" hidden>Back to actual size (100%)</button>
         <p class="hint" id="gridInfo"></p>
       </section>
 
-      <section class="card">
+      <section class="card" id="sourceBox">
         <h2>3 · Height from</h2>
         <div class="seg" role="radiogroup" aria-label="Height source">
           <button type="button" data-source="gray" class="on" role="radio" aria-checked="true">Brightness</button>
@@ -80,7 +117,7 @@
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" id="shapeBox">
         <h2>4 · Shape</h2>
         <label>Relief depth <output id="o_depthMm"></output>
           <input type="range" id="depthMm" min="0.5" max="30" step="0.1" value="6"></label>
@@ -130,11 +167,12 @@
       <div id="viewer" class="viewer"></div>
       <div class="view-empty" id="viewEmpty">
         <p><strong>Relief Carve</strong></p>
-        <p>Load an image to turn it into a carvable relief.<br>Finish the toolpaths in Fusion 360, or right here for the Snapmaker Artisan.</p>
+        <p>Load an image to turn it into a carvable relief, or an STL to carve it.<br>Finish the toolpaths in Fusion 360, or right here for the Snapmaker Artisan.</p>
       </div>
       <div class="view-bar">
         <div class="seg small" role="radiogroup" aria-label="Preview">
           <button type="button" data-view="relief" class="on" role="radio" aria-checked="true">Relief</button>
+          <button type="button" data-view="model" role="radio" aria-checked="false" hidden>3D model</button>
           <button type="button" data-view="sim" role="radio" aria-checked="false" disabled>Simulated cut</button>
           <button type="button" data-view="print" role="radio" aria-checked="false" disabled>Print model</button>
         </div>
@@ -148,6 +186,10 @@
         </div>
         <button type="button" id="topView" class="small">Top</button>
         <button type="button" id="resetView" class="small">Reset view</button>
+      </div>
+      <div class="pickbar" id="pickBar" hidden>
+        <span>Drag the model until you see the side to carve.</span>
+        <button type="button" class="primary" id="useView">Carve from this view</button>
       </div>
       <div class="progress" id="progress" hidden><div class="bar"><span></span></div><em></em></div>
     </section>

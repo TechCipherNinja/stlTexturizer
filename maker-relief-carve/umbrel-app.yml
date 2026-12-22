@@ -4,10 +4,11 @@ name: Relief Carve
 tagline: Turn any image into a relief to CNC carve or 3D print
 icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/icon.svg
 category: files
-version: "1.5.0"
+version: "1.6.0"
 port: 8733
 description: >-
-  Relief Carve turns a photo, logo or drawing into a high-resolution 3D relief for CNC
+  Relief Carve carves STL parts at their exact size on the Snapmaker Artisan, and turns a
+  photo, logo or drawing into a high-resolution 3D relief for CNC
   carving. Pick brightness-to-height for logos and line art, or the built-in AI depth
   model for photos of people, pets and objects, then shape it with depth, background
   cutoff, height curve, smoothing, sharpening, fine photo detail and a flat frame rim.
@@ -45,11 +46,9 @@ gallery:
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-2.jpg
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-3.jpg
 releaseNotes: >-
-  Softer edges: roll the subject's outline down into the background (soft, rounded or
-  bevel) and fade the relief at its outer border. New relief types: sunken (set into the
-  surface) and intaglio (hollowed out, like a mold). Also fixes roughing toolpaths whose
-  rapid moves could brush leftover stock next to steep slopes; regenerate G-code made with
-  earlier versions.
+  Load an STL and make Artisan G-code from it. Exact mode carves the part at its real size
+  and heights; Relief mode flattens a 3D model into a relief of the depth you choose. Pick
+  any side or angle, set the units, scale, space around the part and a depth limit.
 dependencies: []
 path: ""
 defaultUsername: ""

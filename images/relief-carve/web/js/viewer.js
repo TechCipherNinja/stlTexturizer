@@ -111,6 +111,37 @@ export class Viewer {
     if (frame || changed || !this.framed) this.frame();
   }
 
+  // The loaded 3D model in its current orientation (R: 3x3 row-major), at carving scale.
+  showModel(tris, R, bounds, scale) {
+    const pos = new Float32Array(tris.length);
+    for (let k = 0; k < tris.length; k += 3) {
+      const x = tris[k], y = tris[k + 1], z = tris[k + 2];
+      for (let a = 0; a < 3; a++) pos[k + a] = (R[a * 3] * x + R[a * 3 + 1] * y + R[a * 3 + 2] * z - bounds.min[a]) * scale;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.computeVertexNormals(); // unindexed: one flat normal per triangle
+    if (!this.modelMaterial) this.modelMaterial = new THREE.MeshStandardMaterial({ color: 0x9fb4c8, roughness: 0.7, metalness: 0, side: THREE.DoubleSide });
+    if (this.mesh) { this.scene.remove(this.mesh); this.mesh.geometry.dispose(); }
+    this.mesh = new THREE.Mesh(geo, this.modelMaterial);
+    this.scene.add(this.mesh);
+    this.size = [bounds.size[0] * scale, bounds.size[1] * scale];
+    this.setLight(this.lightAngle);
+    const r = Math.max(...bounds.size) * scale, c = bounds.size.map((v) => (v * scale) / 2);
+    this.controls.target.set(...c);
+    this.camera.position.set(c[0] + r * 0.4, c[1] - r * 1.6, c[2] + r * 1.5);
+    this.camera.near = r / 200; this.camera.far = r * 20;
+    this.camera.updateProjectionMatrix();
+    this.framed = false; // the relief view frames itself again
+  }
+
+  // Rotation that turns what the camera sees into the top view.
+  viewRotation() {
+    this.camera.updateMatrixWorld();
+    const e = this.camera.matrixWorld.elements;
+    return [e[0], e[1], e[2], e[4], e[5], e[6], e[8], e[9], e[10]];
+  }
+
   // moves: Float64 [type,x,y,z,...] in relief XY. Cuts in blue, rapids in faint red.
   showToolpaths(opsMoves) {
     this.clearToolpaths();
