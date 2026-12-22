@@ -4,7 +4,7 @@ name: Relief Carve
 tagline: Turn any image into a relief to CNC carve or 3D print
 icon: https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/icon.svg
 category: files
-version: "1.4.0"
+version: "1.5.0"
 port: 8733
 description: >-
   Relief Carve turns a photo, logo or drawing into a high-resolution 3D relief for CNC
@@ -45,10 +45,11 @@ gallery:
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-2.jpg
   - https://raw.githubusercontent.com/TechCipherNinja/stlTexturizer/main/maker-relief-carve/screenshot-3.jpg
 releaseNotes: >-
-  Relief prints in 1, 2, 3 or 4 colors (height bands, made for a Bambu AMS or a dual
-  extruder), with a 3MF of all parts, a one-body STL plus the filament change heights,
-  and optional one-color sides. Also fixes non-manifold edges where two parts of a shape
-  touched at a single corner.
+  Softer edges: roll the subject's outline down into the background (soft, rounded or
+  bevel) and fade the relief at its outer border. New relief types: sunken (set into the
+  surface) and intaglio (hollowed out, like a mold). Also fixes roughing toolpaths whose
+  rapid moves could brush leftover stock next to steep slopes; regenerate G-code made with
+  earlier versions.
 dependencies: []
 path: ""
 defaultUsername: ""

@@ -18,6 +18,10 @@ Image → high-resolution CNC relief, packaged for umbrelOS (`maker-relief-carve
   (ball, V-bit, tapered ball nose; X, Y or X+Y raster), simulated result preview, and
   `.cnc` files with the same header Luban writes for the Artisan (`levelTwoCNCToolheadForSM2`,
   machine `A400`) so the touchscreen shows the thumbnail, size and time.
+- **Edges and relief type**: edge roll-off (soft, rounded or bevel) where the subject meets
+  the flat background, a fade at the outer border that follows the printed outline, and
+  raised, sunken (natural shape set into the surface) or intaglio (mold) reliefs. Distances
+  are exact and placed between grid cells, so slopes don't copy the outline's stair-steps.
 - **3D printing**: relief prints in 1-4 colours and lithophanes (dark = thick, frame,
   optional mirror, backlit preview). Colours are height bands (each printed layer is one
   colour, so an AMS only swaps at the change heights), exported as one STL per colour, a

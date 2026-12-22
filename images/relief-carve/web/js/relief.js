@@ -239,6 +239,160 @@ export function compressRelief(v, nx, ny, amount, cliffs) {
   return normalize(u, 0.05, 99.95);
 }
 
+// ---------------------------------------------------------------- edges and relief type
+
+// Exact Euclidean distance (in cells) from every cell to the nearest cell where
+// mask == target (Felzenszwalb & Huttenlocher). Exact, because the octagonal error of a
+// chamfer distance would show up as ridges in a wide roll-off. Infinity-free: when no
+// target cell exists every distance is `far`.
+// nearest (optional Int32Array) receives the index of that closest cell.
+export function distanceTo(mask, target, nx, ny, far = 1e6, nearest = null) {
+  const INF = far * far;
+  const d = new Float64Array(nx * ny);
+  for (let k = 0; k < d.length; k++) d[k] = mask[k] === target ? 0 : INF;
+  const n = Math.max(nx, ny);
+  const f = new Float64Array(n), v = new Int32Array(n), z = new Float64Array(n + 1);
+  const from = nearest ? new Int32Array(n) : null;
+  if (nearest) for (let k = 0; k < d.length; k++) nearest[k] = k;
+  const pass = (len, base, stride) => {
+    for (let q = 0; q < len; q++) f[q] = d[base + q * stride];
+    if (from) for (let q = 0; q < len; q++) from[q] = nearest[base + q * stride];
+    let k = 0;
+    v[0] = 0; z[0] = -Infinity; z[1] = Infinity;
+    for (let q = 1; q < len; q++) {
+      let s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+      while (s <= z[k]) {
+        k--;
+        s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+      }
+      k++;
+      v[k] = q; z[k] = s; z[k + 1] = Infinity;
+    }
+    k = 0;
+    for (let q = 0; q < len; q++) {
+      while (z[k + 1] < q) k++;
+      d[base + q * stride] = (q - v[k]) ** 2 + f[v[k]];
+      if (from) nearest[base + q * stride] = from[v[k]];
+    }
+  };
+  for (let i = 0; i < nx; i++) pass(ny, i, nx);
+  for (let j = 0; j < ny; j++) pass(nx, j * nx, 1);
+  const out = new Float32Array(nx * ny);
+  for (let k = 0; k < out.length; k++) out[k] = Math.min(far, Math.sqrt(d[k]));
+  return out;
+}
+
+// Flip connected patches (4-neighbour) smaller than minCells, so noise specks in the
+// background or pinholes in the subject don't each get an edge of their own.
+export function removeSpecks(mask, nx, ny, minCells) {
+  const seen = new Uint8Array(mask.length);
+  const stack = new Int32Array(mask.length);
+  for (let start = 0; start < mask.length; start++) {
+    if (seen[start]) continue;
+    const val = mask[start];
+    let head = 0, tail = 0;
+    stack[tail++] = start; seen[start] = 1;
+    while (head < tail) {
+      const k = stack[head++], i = k % nx;
+      if (i > 0 && !seen[k - 1] && mask[k - 1] === val) { seen[k - 1] = 1; stack[tail++] = k - 1; }
+      if (i < nx - 1 && !seen[k + 1] && mask[k + 1] === val) { seen[k + 1] = 1; stack[tail++] = k + 1; }
+      if (k >= nx && !seen[k - nx] && mask[k - nx] === val) { seen[k - nx] = 1; stack[tail++] = k - nx; }
+      if (k < mask.length - nx && !seen[k + nx] && mask[k + nx] === val) { seen[k + nx] = 1; stack[tail++] = k + nx; }
+    }
+    if (tail < minCells) for (let q = 0; q < tail; q++) mask[stack[q]] = val ? 0 : 1;
+  }
+}
+
+// Distance (cells) from each cell to the outline, placed between cells where `level`
+// crosses zero. Whole-cell distances would copy the outline's stair-steps into the slope
+// as streaks. side: measure for cells where mask == side.
+function outlineDistance(mask, side, level, nx, ny) {
+  const near = new Int32Array(mask.length);
+  const other = side ? 0 : 1;
+  const d = distanceTo(mask, other, nx, ny, 1e6, near);
+  const off = new Float32Array(mask.length).fill(-1); // outline's distance from a border cell
+  const frac = (q, r) => { // where the outline crosses between cells q and r (0..1)
+    const a = level[q], b = level[r];
+    return a * b < 0 ? a / (a - b) : 0.5;
+  };
+  for (let k = 0; k < d.length; k++) {
+    if (mask[k] !== side || d[k] >= 1e6) continue;
+    const q = near[k];
+    if (off[q] < 0) {
+      const i = q % nx;
+      let tx = Infinity, ty = Infinity;
+      if (i > 0 && mask[q - 1] === side) tx = Math.min(tx, frac(q, q - 1));
+      if (i < nx - 1 && mask[q + 1] === side) tx = Math.min(tx, frac(q, q + 1));
+      if (q >= nx && mask[q - nx] === side) ty = Math.min(ty, frac(q, q - nx));
+      if (q < mask.length - nx && mask[q + nx] === side) ty = Math.min(ty, frac(q, q + nx));
+      off[q] = tx === Infinity && ty === Infinity ? 0.5
+        : 1 / Math.sqrt(1 / Math.max(1e-3, tx) ** 2 + 1 / Math.max(1e-3, ty) ** 2);
+    }
+    d[k] = Math.max(0, d[k] - off[q]);
+  }
+  return d;
+}
+
+// Edge cross-section: 0 at the outline, 1 at the full width.
+export function edgeProfile(shape) {
+  if (shape === 'round') return (t) => (t >= 1 ? 1 : t <= 0 ? 0 : Math.sqrt(1 - (1 - t) * (1 - t)));
+  if (shape === 'bevel') return (t) => Math.min(1, Math.max(0, t));
+  return (t) => (t >= 1 ? 1 : t <= 0 ? 0 : t * t * (3 - 2 * t)); // soft S-curve
+}
+
+const FLOOR = 0.01; // heights (0..1) at or below this count as background
+
+// v: heights 0..1 (background = 0). Returns heights 0..1 with the relief type, the edge
+// roll-off and the border fade applied.
+//   raised    the subject stands on the background
+//   sunken    the background stays at the surface; the subject keeps its natural shape but
+//             is set into the surface, with the outline as its deepest line
+//   intaglio  the subject is hollowed out of the surface (nearest = deepest), like a mold
+// level: signed height above the background, unclamped, to place the outline precisely.
+function applyEdges(v, level, nx, ny, res, o, borderMask) {
+  const type = o.reliefType || 'raised';
+  const w = Math.max(0, o.edgeMm || 0) / res; // in cells
+  const prof = edgeProfile(o.edgeShape);
+  const n = v.length;
+  if (w > 0 || type === 'sunken') {
+    const subject = new Uint8Array(n);
+    for (let k = 0; k < n; k++) subject[k] = v[k] > FLOOR ? 1 : 0;
+    removeSpecks(subject, nx, ny, 1 / (res * res)); // patches under 1 mm2
+    let floor = 0;
+    for (let k = 0; k < n; k++) if (!subject[k]) floor++;
+    if (o.info) o.info.floorShare = floor / n;
+    if (floor > 0 && floor < n) {
+      if (w > 0) {
+        // signed distance: + inside the subject, - in the background. A light blur of
+        // the signed field evens out what is left of the outline's stair-steps.
+        const sd = outlineDistance(subject, 1, level, nx, ny);
+        const out = outlineDistance(subject, 0, level, nx, ny);
+        for (let k = 0; k < n; k++) if (!subject[k]) sd[k] = -out[k];
+        const d = blur(sd, nx, ny, Math.min(6, w / 4));
+        for (let k = 0; k < n; k++) {
+          if (subject[k]) v[k] *= prof(d[k] / w);
+          else v[k] = type === 'sunken' ? prof(-d[k] / w) : 0;
+        }
+      } else for (let k = 0; k < n; k++) if (!subject[k]) v[k] = type === 'sunken' ? 1 : 0;
+    }
+  }
+  if (type === 'intaglio') for (let k = 0; k < n; k++) v[k] = 1 - v[k];
+
+  if (o.borderFadeMm > 0) {
+    const fw = o.borderFadeMm / res, skip = Math.max(0, o.frameMm || 0) / res;
+    const base = type === 'raised' ? 0 : 1; // the background level of this relief type
+    const d = borderMask ? distanceTo(borderMask, 0, nx, ny) : null;
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const k = j * nx + i;
+      let e = Math.min(i, j, nx - 1 - i, ny - 1 - j);
+      if (d) e = Math.min(e, Math.max(0, d[k] - 1));
+      const m = prof((e - skip) / fw);
+      if (m < 1) v[k] = base + (v[k] - base) * m;
+    }
+  }
+  return v;
+}
+
 let compressCache = { key: null, v: null };
 
 export const DEFAULT_RELIEF = {
@@ -255,9 +409,14 @@ export const DEFAULT_RELIEF = {
   frameMm: 0,            // flat rim at full height around the edge
   compress: 0,           // 0..1 bas-relief compression of large depth jumps
   cliffs: 0,             // 0..1 cap on the steepest jumps
+  reliefType: 'raised',  // 'raised' | 'sunken' | 'intaglio'
+  edgeMm: 0,             // roll-off width where the subject meets the background
+  edgeShape: 'soft',     // 'soft' | 'round' | 'bevel'
+  borderFadeMm: 0,       // fade into the background level near the outer border
 };
 
-// src: { gray: Float32 (nx*ny, 0..1 luminance), depth?: Float32 (nx*ny), alpha?: Float32 }
+// src: { gray: Float32 (nx*ny, 0..1 luminance), depth?: Float32 (nx*ny), alpha?: Float32,
+//        borderMask?: Uint8 (outline the border fade follows instead of the rectangle) }
 export function buildRelief(src, nx, ny, res, opt) {
   const o = { ...DEFAULT_RELIEF, ...opt };
   const useDepth = o.source === 'depth' && src.depth;
@@ -287,7 +446,10 @@ export function buildRelief(src, nx, ny, res, opt) {
 
   const b = Math.min(0.95, Math.max(0, o.background));
   const g = o.gamma > 0 ? o.gamma : 1;
+  const level = new Float32Array(v.length);
+  const cut = b + (1 - b) * Math.pow(FLOOR, 1 / g); // raw height that ends up at FLOOR
   for (let i = 0; i < v.length; i++) {
+    level[i] = v[i] - cut;
     let x = Math.min(1, Math.max(0, v[i]));
     x = b > 0 ? Math.max(0, (x - b) / (1 - b)) : x;
     if (g !== 1) x = Math.pow(x, g);
@@ -295,8 +457,13 @@ export function buildRelief(src, nx, ny, res, opt) {
   }
   if (o.useAlpha && src.alpha) {
     const a = o.smoothMm > 0 ? blur(src.alpha, nx, ny, o.smoothMm / res) : src.alpha;
-    for (let i = 0; i < v.length; i++) v[i] *= a[i];
+    for (let i = 0; i < v.length; i++) {
+      v[i] *= a[i];
+      if (a[i] < 0.999) level[i] = v[i] - FLOOR;
+    }
   }
+
+  applyEdges(v, level, nx, ny, res, o, src.borderMask);
 
   const h = new Float32Array(nx * ny);
   for (let i = 0; i < h.length; i++) h[i] = v[i] * o.depthMm;

@@ -84,11 +84,30 @@
         <h2>4 · Shape</h2>
         <label>Relief depth <output id="o_depthMm"></output>
           <input type="range" id="depthMm" min="0.5" max="30" step="0.1" value="6"></label>
+        <label>Relief type
+          <select id="reliefType">
+            <option value="raised">Raised (stands on the background)</option>
+            <option value="sunken">Sunken (natural shape, set into the surface)</option>
+            <option value="intaglio">Intaglio (hollowed out, like a mold)</option>
+          </select>
+        </label>
         <label>Relief compression <output id="o_compress"></output>
           <input type="range" id="compress" min="0" max="1" step="0.01" value="0"></label>
         <label>Soften cliffs <output id="o_cliffs"></output>
           <input type="range" id="cliffs" min="0" max="1" step="0.01" value="0"></label>
         <p class="hint">Compression squeezes big depth jumps so fine detail gets more of the relief depth, the classic bas-relief look. Start around 0.4–0.6 for photos.</p>
+        <label>Edge roll-off <output id="o_edgeMm"></output>
+          <input type="range" id="edgeMm" min="0" max="15" step="0.1" value="0"></label>
+        <label>Edge shape
+          <select id="edgeShape">
+            <option value="soft">Soft (S-curve)</option>
+            <option value="round">Rounded</option>
+            <option value="bevel">Bevel (straight slope)</option>
+          </select>
+        </label>
+        <label>Fade at outer border <output id="o_borderFadeMm"></output>
+          <input type="range" id="borderFadeMm" min="0" max="30" step="0.5" value="0"></label>
+        <p class="hint warn" id="edgeNote" hidden></p>
         <label class="check"><input type="checkbox" id="invert"> Invert (dark = high)</label>
         <label>Background cutoff <output id="o_background"></output>
           <input type="range" id="background" min="0" max="0.9" step="0.01" value="0"></label>
