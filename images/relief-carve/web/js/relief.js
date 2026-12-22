@@ -396,7 +396,7 @@ function applyEdges(v, level, nx, ny, res, o, borderMask) {
 let compressCache = { key: null, v: null };
 
 export const DEFAULT_RELIEF = {
-  source: 'gray',        // 'gray' | 'depth'
+  source: 'gray',        // 'gray' | 'depth' | 'model' (gray holds the model's heights)
   invert: false,
   background: 0,         // 0..0.9: values below this become the flat floor
   useAlpha: true,        // transparent pixels become floor
@@ -420,7 +420,8 @@ export const DEFAULT_RELIEF = {
 export function buildRelief(src, nx, ny, res, opt) {
   const o = { ...DEFAULT_RELIEF, ...opt };
   const useDepth = o.source === 'depth' && src.depth;
-  let v = normalize(useDepth ? src.depth : src.gray);
+  // a 3D model has no outliers to ignore, so its full height range counts
+  let v = o.source === 'model' ? normalize(src.gray, 0, 100) : normalize(useDepth ? src.depth : src.gray);
   if (o.invert) for (let i = 0; i < v.length; i++) v[i] = 1 - v[i];
 
   if (useDepth && o.photoDetail > 0) {
@@ -444,12 +445,24 @@ export function buildRelief(src, nx, ny, res, opt) {
   }
   if (o.smoothMm > 0) v = blur(v, nx, ny, o.smoothMm / res);
 
+  // A 3D model's outline is known exactly. Compression bends the background and lifts the
+  // subject off it, so set the subject's lowest point just above a flat background again.
+  let outline = null;
+  if (o.source === 'model' && src.alpha) {
+    outline = blur(src.alpha, nx, ny, 1.5);
+    let empty = false, ref = Infinity;
+    for (let i = 0; i < v.length; i++) { if (src.alpha[i]) { if (v[i] < ref) ref = v[i]; } else empty = true; }
+    const lift = empty ? 0.02 : 0;
+    for (let i = 0; i < v.length; i++) v[i] = src.alpha[i] ? lift + ((1 - lift) * (v[i] - ref)) / Math.max(1e-6, 1 - ref) : 0;
+  }
+
   const b = Math.min(0.95, Math.max(0, o.background));
   const g = o.gamma > 0 ? o.gamma : 1;
   const level = new Float32Array(v.length);
   const cut = b + (1 - b) * Math.pow(FLOOR, 1 / g); // raw height that ends up at FLOOR
   for (let i = 0; i < v.length; i++) {
     level[i] = v[i] - cut;
+    if (outline) level[i] = Math.min(level[i], outline[i] - 0.5);
     let x = Math.min(1, Math.max(0, v[i]));
     x = b > 0 ? Math.max(0, (x - b) / (1 - b)) : x;
     if (g !== 1) x = Math.pow(x, g);

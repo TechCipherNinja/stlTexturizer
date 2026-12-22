@@ -41,6 +41,7 @@ jobs:
           node tests/toolpath.test.mjs
           node tests/printmesh.test.mjs
           node tests/relief.test.mjs
+          node tests/model.test.mjs
       - name: Depth pipeline and server tests
         working-directory: images/relief-carve
         run: |

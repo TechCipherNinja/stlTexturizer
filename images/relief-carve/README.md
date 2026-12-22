@@ -18,6 +18,10 @@ Image → high-resolution CNC relief, packaged for umbrelOS (`maker-relief-carve
   (ball, V-bit, tapered ball nose; X, Y or X+Y raster), simulated result preview, and
   `.cnc` files with the same header Luban writes for the Artisan (`levelTwoCNCToolheadForSM2`,
   machine `A400`) so the touchscreen shows the thumbnail, size and time.
+- **STL input**: *Exact* carves a part at its drawn size and heights (no smoothing or
+  rescaling); *Relief* flattens a 3D model to a chosen depth. Any side or viewing angle,
+  mm/cm/inch, scaling, space around the part and a depth limit. Height maps are computed on
+  the CPU: heights are exact, walls are placed to within one grid step, undercuts stay solid.
 - **Edges and relief type**: edge roll-off (soft, rounded or bevel) where the subject meets
   the flat background, a fade at the outer border that follows the printed outline, and
   raised, sunken (natural shape set into the surface) or intaglio (mold) reliefs. Distances
@@ -64,6 +68,7 @@ app makes no outside requests.
     node tests/toolpath.test.mjs
     node tests/printmesh.test.mjs
     node tests/relief.test.mjs
+    node tests/model.test.mjs
     python3 tests/test_depth.py      # numpy, pillow, onnx, onnxruntime
 
 The tests simulate the material on the design grid and check that no move gouges the final

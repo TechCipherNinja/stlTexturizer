@@ -2,6 +2,7 @@ import { Viewer } from './viewer.js';
 import { installHelp } from './help.js';
 import { gridSize, luminance, alphaMask } from './relief.js';
 import { stlTriangles } from './export.js';
+import { POSES, TURN90, multiply, modelGrid } from './model.js';
 import {
   MATERIALS, TYPE_LABELS, allTools, toolById, customTools, loadCustomTools, saveCustomTools,
   feedsFor, describeTool, detailRadius, validateTool,
@@ -20,6 +21,8 @@ const state = {
   version: 'dev',
   depthAvailable: false,
   image: null,       // ImageBitmap
+  model: null,       // { tris, count, pose, bounds, scale, id } when an STL is loaded
+  mmode: 'exact',    // 'exact' | 'relief': how an STL is carved
   imageBlob: null,   // what we send to the depth model
   imageName: 'relief',
   source: 'gray',
@@ -91,7 +94,7 @@ const PERSIST = [
   'finishFeed', 'finishPlunge', 'finishRpm', 'jog', 'endZ', 'spindleMode', 'dwell', 'theme', 'lockAspect',
   'pShape', 'pTol', 'pHole', 'pHoleD', 'pHoleM', 'pBase', 'lMin', 'lMax', 'lFrameW', 'lFrameT', 'lGamma',
   'lSmooth', 'lMirror', 'pColors', 'pSplit1', 'pSplit2', 'pSplit3', 'pCol1', 'pCol2', 'pCol3', 'pCol4',
-  'pSides', 'pSideW', 'helpOn',
+  'pSides', 'pSideW', 'helpOn', 'modelUnits',
 ];
 let saveTimer = 0;
 function collectSettings() {
@@ -102,10 +105,13 @@ function collectSettings() {
     s[id] = el.type === 'checkbox' ? el.checked : el.value;
   }
   s.pMode = state.pmode;
+  s.mMode = state.mmode;
+  if (state.model) { delete s.widthMm; s.edges = state.edgesBefore; s.finishDir = state.dirBefore; } // the part's own size, not a preference
   return s;
 }
 function applySettings(s) {
   if (s.pMode) state.pmode = s.pMode;
+  if (s.mMode === 'relief') state.mmode = 'relief';
   if (state.pmode === 'twocolor') { // settings from 1.2 and earlier
     state.pmode = 'relief';
     if (!s.pColors) s = { ...s, pColors: '2', pSplit1: s.pSplit, pCol1: s.pColA, pCol2: s.pColB,
@@ -147,6 +153,13 @@ function applyTheme() {
 }
 
 function refreshView(frame = false) {
+  $('pickBar').hidden = state.view !== 'model';
+  if (state.view === 'model' && state.model) {
+    const m = state.model;
+    viewer.clearToolpaths();
+    viewer.showModel(m.tris, m.pose, m.bounds, m.scale);
+    return;
+  }
   const r = state.relief;
   if (!r) return;
   const W = (r.nx - 1) * r.res, Hh = (r.ny - 1) * r.res;
@@ -176,8 +189,14 @@ function shiftZ(moves, dz) {
 }
 
 // ------------------------------------------------------------------ image loading
+function loadFile(file) {
+  if (!file) return;
+  if (/\.stl$/i.test(file.name || '') || /stl/i.test(file.type)) loadModel(file);
+  else loadImage(file);
+}
+
 async function loadImage(file) {
-  if (!file || !file.type.startsWith('image/')) { setStatus('That file is not an image.', true); return; }
+  if (!file || !file.type.startsWith('image/')) { setStatus('That file is not an image or an STL.', true); return; }
   let bmp;
   try {
     bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -185,6 +204,7 @@ async function loadImage(file) {
     setStatus('Could not read that image.', true);
     return;
   }
+  clearModel();
   state.image = bmp;
   state.imageId++;
   state.imageName = file.name || 'pasted';
@@ -201,6 +221,116 @@ async function loadImage(file) {
   else scheduleRelief(true);
 }
 
+// ------------------------------------------------------------------ 3D model (STL)
+const exactMode = () => !!state.model && state.mmode === 'exact';
+
+async function loadModel(file) {
+  setStatus('Reading the STL…');
+  let r;
+  const pose = POSES.top.slice();
+  try {
+    const buffer = await file.arrayBuffer();
+    r = await call('model', { buffer, pose }, [buffer]);
+  } catch (err) { setStatus(`STL failed: ${err.message}`, true); return; }
+  if (!state.model) {
+    state.edgesBefore = $('edges').value;
+    $('edges').value = 'past'; // parts are cut to their edge, not left with a rim
+    state.dirBefore = $('finishDir').value;
+    $('finishDir').value = 'xy'; // one direction leaves lumps on walls that run along it
+    describeOps();
+  }
+  dropRelief();
+  state.image = null; state.imageBlob = null; state.depth = null;
+  state.imageId++;
+  state.imageName = file.name || 'model.stl';
+  state.model = { tris: r.tris, count: r.count, bounds: r.bounds, pose, scale: Number($('modelUnits').value), id: state.imageId };
+  $('modelSide').value = 'top';
+  $('cutLimit').value = 0;
+  $('modelMargin').value = 0;
+  $('thumb').hidden = true;
+  $('dropText').textContent = 'Drop or click to replace';
+  $('imgInfo').textContent = `${state.imageName} · ${r.count.toLocaleString()} triangles`;
+  $('viewEmpty').hidden = true;
+  updateModelUi();
+  setView('relief');
+  scheduleRelief(true);
+}
+
+function clearModel() {
+  if (!state.model) return;
+  state.model = null;
+  $('edges').value = state.edgesBefore || 'inside';
+  $('finishDir').value = state.dirBefore || 'x';
+  describeOps();
+  if (state.view === 'model') setView('relief');
+  updateModelUi();
+}
+
+// Show the controls that make sense for a picture, an exact part or a model relief.
+function updateModelUi() {
+  const m = state.model, exact = exactMode();
+  $('modelBox').hidden = !m;
+  $('sourceBox').hidden = !!m;
+  $('shapeBox').hidden = exact;
+  $('cutLimitRow').hidden = !exact;
+  document.querySelector('[data-view="model"]').hidden = !m;
+  $('lockAspect').disabled = !!m;
+  $('photoDetailRow').hidden = !!m || state.source !== 'depth';
+  $('useAlpha').closest('label').hidden = !!m;
+  document.querySelectorAll('[data-mmode]').forEach((b) => {
+    const on = b.dataset.mmode === state.mmode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-checked', on);
+  });
+  $('mmodeHint').textContent = exact
+    ? 'Carves the part as drawn: real size, real heights, no smoothing. Undercuts can’t be reached from above and are left solid. Finish flat-faced parts with a flat end mill, curved ones with a ball.'
+    : 'Flattens the model to the relief depth in step 4, with compression and soft edges.';
+  if (m) syncModelSize(); else { $('actualSize').hidden = true; $('gridInfo').classList.remove('warn'); syncSize('widthMm'); }
+}
+
+function syncModelSize(changed) {
+  const m = state.model, [sx, sy, sz] = m.bounds.size, unit = Number($('modelUnits').value);
+  if (changed === 'widthMm' && num('widthMm') > 0) m.scale = num('widthMm') / sx;
+  if (changed === 'heightMm' && num('heightMm') > 0) m.scale = num('heightMm') / sy;
+  $('widthMm').value = +(sx * m.scale).toFixed(2);
+  $('heightMm').value = +(sy * m.scale).toFixed(2);
+  const pct = (m.scale / unit) * 100;
+  $('actualSize').hidden = Math.abs(pct - 100) < 0.05;
+  const full = [sx, sy, sz].map((v) => fmt(v * m.scale, 2)).join(' × ');
+  $('modelInfo').textContent = `Model ${full} mm at ${fmt(pct, pct < 10 ? 1 : 0)}%.`;
+  updateGridInfo();
+}
+
+const modelMargin = () => Math.max(0, num('modelMargin') || 0);
+
+async function setPose(pose, side) {
+  const m = state.model;
+  if (!m) return;
+  const { bounds } = await call('pose', { pose });
+  if (m !== state.model) return;
+  m.pose = pose; m.bounds = bounds;
+  $('modelSide').value = side;
+  syncModelSize();
+  if (state.view === 'model') refreshView();
+  scheduleRelief(true);
+}
+
+// Views within 3° of square snap to square, so a flat face stays flat.
+function snapRotation(R) {
+  const rows = [0, 3, 6].map((o) => [0, 1, 2].findIndex((a) => Math.abs(R[o + a]) > Math.cos((3 * Math.PI) / 180)));
+  if (rows.includes(-1)) return R;
+  const S = new Array(9).fill(0);
+  rows.forEach((a, r) => { S[r * 3 + a] = Math.sign(R[r * 3 + a]); });
+  return S;
+}
+
+function useView() {
+  const pose = snapRotation(multiply(viewer.viewRotation(), state.model.pose));
+  const side = Object.keys(POSES).find((k) => POSES[k].every((v, i) => v === pose[i])) || 'custom';
+  setView('relief');
+  setPose(pose, side);
+}
+
 // The model never needs more than 2048 px; big phone photos are shrunk before upload.
 async function shrinkForModel(bmp, file) {
   const max = 2048;
@@ -212,6 +342,7 @@ async function shrinkForModel(bmp, file) {
 }
 
 function syncSize(changed) {
+  if (state.model) { syncModelSize(changed); return; }
   const img = state.image;
   if (!img || !$('lockAspect').checked) { updateGridInfo(); return; }
   const aspect = img.height / img.width;
@@ -222,6 +353,10 @@ function syncSize(changed) {
 
 function currentGrid() {
   const res = num('res');
+  if (state.model) {
+    const g = modelGrid(state.model.bounds.size, state.model.scale, modelMargin(), res);
+    return { res, W: (g.nx - 1) * res, H: (g.ny - 1) * res, ...g };
+  }
   const W = Math.min(400, Math.max(5, num('widthMm') || 150));
   const H = Math.min(400, Math.max(5, num('heightMm') || 100));
   return { res, W, H, ...gridSize(W, H, res) };
@@ -231,7 +366,9 @@ function updateGridInfo() {
   const g = currentGrid();
   const mp = (g.nx * g.ny) / 1e6;
   $('gridInfo').textContent = `${g.nx} × ${g.ny} samples (${fmt(mp, 1)} M). The Artisan's work area is about 400 × 400 mm.`;
-  $('gridInfo').classList.toggle('warn', mp > 16);
+  const tooBig = g.W > 400.5 || g.H > 400.5;
+  if (tooBig) $('gridInfo').textContent = `${fmt(g.W, 0)} × ${fmt(g.H, 0)} mm is larger than the Artisan's 400 × 400 mm work area. Check the STL units or make it smaller.`;
+  $('gridInfo').classList.toggle('warn', mp > 16 || tooBig);
   // STL spacing options: multiples of the grid
   const sel = $('stlStep');
   const prev = sel.value;
@@ -388,11 +525,25 @@ function showEdgeNote(opt, info) {
     : 'Everything counts as background. Lower Background cutoff.';
 }
 
+// Forget the current relief, so nothing can be exported or carved from an old one.
+function dropRelief() {
+  state.relief = null;
+  invalidateToolpaths();
+  invalidatePrint();
+  for (const id of ['generate', 'dlStl', 'dlPng', 'buildPrint']) $(id).disabled = true;
+}
+
 async function buildRelief(frame) {
-  if (!state.image) return;
+  if (!state.image && !state.model) return;
   if (reliefBusy) { reliefAgain = true; return; }
   reliefBusy = true;
   const g = currentGrid();
+  if (state.model && (g.W > 400.5 || g.H > 400.5)) {
+    dropRelief();
+    setStatus('Too large for the Artisan: check the STL units or the size.', true);
+    reliefBusy = false;
+    return;
+  }
   if (g.nx * g.ny > 40e6) {
     setStatus('That size and resolution is too large; pick a coarser resolution.', true);
     reliefBusy = false;
@@ -400,17 +551,24 @@ async function buildRelief(frame) {
   }
   setStatus('Building relief…');
   try {
-    const { gray, alpha } = sampleImage(g.nx, g.ny);
-    const payload = { nx: g.nx, ny: g.ny, res: g.res, opt: reliefOptions(), gray, alpha };
-    const transfer = [gray.buffer, alpha.buffer];
-    if (payload.opt.source === 'depth') {
-      payload.depth = state.depth.data.slice();
-      payload.dw = state.depth.w; payload.dh = state.depth.h;
-      transfer.push(payload.depth.buffer);
+    let payload, transfer = [];
+    if (state.model) {
+      const m = state.model;
+      payload = { res: g.res, opt: reliefOptions(), model: { id: m.id, pose: m.pose, scale: m.scale, margin: modelMargin(), exact: exactMode(), limit: num('cutLimit') || 0 } };
+    } else {
+      const { gray, alpha } = sampleImage(g.nx, g.ny);
+      payload = { nx: g.nx, ny: g.ny, res: g.res, opt: reliefOptions(), gray, alpha };
+      transfer = [gray.buffer, alpha.buffer];
+      if (payload.opt.source === 'depth') {
+        payload.depth = state.depth.data.slice();
+        payload.dw = state.depth.w; payload.dh = state.depth.h;
+        transfer.push(payload.depth.buffer);
+      }
     }
     const r = await call('relief', payload, transfer);
-    state.relief = { H: r.H, nx: r.nx, ny: r.ny, res: r.res, depth: payload.opt.depthMm };
-    showEdgeNote(payload.opt, r.info);
+    state.relief = { H: r.H, nx: r.nx, ny: r.ny, res: r.res, depth: r.depth };
+    if (!exactMode()) showEdgeNote(payload.opt, r.info);
+    else $('modelInfo').textContent = `${$('modelInfo').textContent.split(' Carved')[0]} Carved ${fmt(r.depth, 2)} mm deep, so the stock must be thicker than that.`;
     invalidateToolpaths();
     invalidatePrint();
     $('buildPrint').disabled = false;
@@ -419,9 +577,13 @@ async function buildRelief(frame) {
     $('dlStl').disabled = $('dlPng').disabled = false;
     $('generate').disabled = !(($('roughOn').checked) || $('finishOn').checked);
     updateStlInfo();
-    setStatus(`Relief ${fmt((r.nx - 1) * r.res)} × ${fmt((r.ny - 1) * r.res)} × ${fmt(payload.opt.depthMm)} mm`);
+    const dims = state.model
+      ? state.model.bounds.size.slice(0, 2).map((v) => v * state.model.scale + 2 * modelMargin())
+      : [(r.nx - 1) * r.res, (r.ny - 1) * r.res];
+    setStatus(`Relief ${dims.map((v) => fmt(v)).join(' × ')} × ${fmt(r.depth, exactMode() ? 2 : 1)} mm`);
   } catch (err) {
-    setStatus(`Relief failed: ${err.message}`, true);
+    dropRelief();
+    setStatus(err.message, true);
   } finally {
     reliefBusy = false;
     if (reliefAgain) { reliefAgain = false; buildRelief(false); }
@@ -1077,13 +1239,13 @@ async function init() {
 
   // image input
   const drop = $('drop');
-  $('file').addEventListener('change', (e) => loadImage(e.target.files[0]));
+  // clearing the value lets the same file be loaded again after an edit in CAD
+  $('file').addEventListener('change', (e) => { loadFile(e.target.files[0]); e.target.value = ''; });
   drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } });
   ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
   ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, () => drop.classList.remove('over')));
-  drop.addEventListener('drop', (e) => { e.preventDefault(); loadImage(e.dataTransfer.files[0]); });
   window.addEventListener('dragover', (e) => e.preventDefault());
-  window.addEventListener('drop', (e) => { e.preventDefault(); if (e.dataTransfer.files[0]) loadImage(e.dataTransfer.files[0]); });
+  window.addEventListener('drop', (e) => { e.preventDefault(); loadFile(e.dataTransfer.files[0]); });
   window.addEventListener('paste', (e) => {
     const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith('image/'));
     if (item) loadImage(item.getAsFile());
@@ -1092,6 +1254,19 @@ async function init() {
   document.querySelectorAll('[data-source]').forEach((b) => b.addEventListener('click', () => setSource(b.dataset.source)));
   $('runAi').addEventListener('click', runDepth);
   for (const id of ['aiModel', 'aiQuality']) $(id).addEventListener('change', () => { updateAiStatus(); saveSettings(); });
+
+  // 3D model
+  document.querySelectorAll('[data-mmode]').forEach((b) => b.addEventListener('click', () => {
+    state.mmode = b.dataset.mmode; updateModelUi(); scheduleRelief(true); saveSettings();
+  }));
+  $('modelSide').addEventListener('change', () => { if (POSES[$('modelSide').value]) setPose(POSES[$('modelSide').value].slice(), $('modelSide').value); });
+  $('modelTurn').addEventListener('click', () => setPose(multiply(TURN90, state.model.pose), 'custom'));
+  $('modelView').addEventListener('click', () => setView('model'));
+  $('useView').addEventListener('click', useView);
+  const actualSize = () => { state.model.scale = Number($('modelUnits').value); syncModelSize(); scheduleRelief(true); };
+  $('actualSize').addEventListener('click', actualSize);
+  $('modelUnits').addEventListener('change', () => { actualSize(); saveSettings(); });
+  for (const id of ['modelMargin', 'cutLimit']) $(id).addEventListener('change', () => { syncModelSize(); scheduleRelief(true); });
 
   // viewer controls
   document.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => { if (!b.disabled) setView(b.dataset.view); }));
