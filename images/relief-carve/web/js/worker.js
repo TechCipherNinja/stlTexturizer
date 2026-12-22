@@ -8,7 +8,8 @@ import { zipSync, strToU8 } from '../vendor/fflate.mjs';
 
 let relief = null; // { H, nx, ny, res, depth }
 let lastOps = null;
-let lastSrc = null;   // { gray, alpha } on the relief grid
+let lastSrc = null;   // { gray, alpha, depth } on the relief grid
+let lastOpt = null;   // options the relief was built with
 let printBodies = null;
 let printSingle = null;   // one-body model for height-based colour changes
 
@@ -33,13 +34,15 @@ function doRelief(m) {
   const { nx, ny, res, opt } = m;
   const src = { gray: m.gray, alpha: m.alpha };
   if (m.depth) src.depth = resample(m.depth, m.dw, m.dh, nx, ny);
+  opt.info = {};
   const H = buildRelief(src, nx, ny, res, opt);
-  relief = { H, nx, ny, res, depth: opt.depthMm };
-  lastSrc = { gray: m.gray, alpha: m.alpha };
+  relief = { H, nx, ny, res, depth: opt.depthMm, type: opt.reliefType || 'raised' };
+  lastSrc = src;
+  lastOpt = opt;
   lastOps = null;
   printBodies = null;
   const copy = H.slice();
-  post({ type: 'relief', id: m.id, H: copy, nx, ny, res }, [copy.buffer]);
+  post({ type: 'relief', id: m.id, H: copy, nx, ny, res, info: opt.info }, [copy.buffer]);
 }
 
 function doToolpaths(m) {
@@ -51,7 +54,8 @@ function doToolpaths(m) {
   const total = m.ops.length;
   m.ops.forEach((op, k) => {
     const t0 = performance.now();
-    const plan = planOperation(H, nx, ny, res, depth, op, m.job, (p) =>
+    const job = { ...m.job, skipSurface: relief.type !== 'raised' };
+    const plan = planOperation(H, nx, ny, res, depth, op, job, (p) =>
       post({ type: 'progress', id: m.id, value: (k + p) / (total + 0.3), label: op.label }));
     const stats = moveStats(plan.moves, op.feed, op.plunge, m.job.jog);
     const notes = [
@@ -115,11 +119,17 @@ function doZip(m) {
 
 function doPrint(m) {
   if (!relief) throw new Error('Build the relief first.');
-  const { H, nx, ny, res, depth } = relief;
+  const { nx, ny, res, depth } = relief;
+  let H = relief.H;
   const p = m.params;
   const progress = (v, label) => post({ type: 'progress', id: m.id, value: v, label });
   const hole = p.hole ? { d: p.hole.d, margin: p.hole.margin } : null;
   const mask = makeMask(nx, ny, res, p.shape, lastSrc?.alpha, hole);
+  if (p.mode !== 'litho' && p.shape !== 'rect' && lastOpt.borderFadeMm > 0) {
+    // the border fade follows the printed outline, not the image rectangle
+    const borderMask = makeMask(nx, ny, res, p.shape, lastSrc.alpha, null);
+    H = buildRelief({ ...lastSrc, borderMask }, nx, ny, res, lastOpt);
+  }
   const bodies = [];
   let preview, colorIndex = null, litho = null, changeZs = [], oneColorSides = false, skipped = [];
   printSingle = null;

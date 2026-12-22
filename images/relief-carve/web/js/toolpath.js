@@ -278,6 +278,24 @@ function rasterOperation(S, opt, progress) {
     return m;
   };
 
+  // Stock left between raster lines stands as high as the higher of the two lines beside
+  // it, not as low as the surface right under the hop. Rapids must clear that.
+  const stockMax = (a, b) => {
+    const n = Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1]));
+    let m = NEG;
+    for (let s = 0; s <= n; s++) {
+      const t = n ? s / n : 0;
+      const i = Math.round(a[0] + (b[0] - a[0]) * t), j = Math.round(a[1] + (b[1] - a[1]) * t);
+      const lower = j0 + Math.floor((j - j0) / step) * step;
+      const upper = Math.min(j1, lower + step);
+      // two cells either way: slivers at the rim of the bit's footprint
+      for (let ii = Math.max(i0, i - 2); ii <= Math.min(i1, i + 2); ii++) {
+        m = Math.max(m, dcc(lower * pw + ii) + allow, dcc(upper * pw + ii) + allow);
+      }
+    }
+    return m;
+  };
+
   let fresh = true;   // first move of this pass: come in from safe height
   let forward = true;
   let prevTop = firstTop;
@@ -322,7 +340,7 @@ function rasterOperation(S, opt, progress) {
           const hm = hopMax(c.sc, sc0);
           const dist = Math.max(Math.abs(c.sc[0] - sc0[0]), Math.abs(c.sc[1] - sc0[1]));
           const direct = dist <= mergeCells && hm <= Math.min(c.z, zs[0]) + 0.002;
-          const lift = Math.max(hm + linkExtra, matTop) + clearance;
+          const lift = direct ? 0 : Math.max(Math.max(hm, stockMax(c.sc, sc0)) + linkExtra, matTop) + clearance;
           writer.travel(cellOf(sc0[0], sc0[1]), zs[0], sc0, direct, Math.min(lift, topZ + clearance));
         }
         for (let q = 2; q < pts.length; q += 2) {
@@ -398,7 +416,9 @@ export function planOperation(H, nx, ny, res, depth, op, job, progress) {
   const layered = rough || op.layered;
   const common = {
     step, layers, allow, clearance: j.clearance, mergeCells, tol: j.tol, writer, topZ, steep: gres * 0.5,
-    zFloor: zMin, firstTop: layered ? topZ : Infinity,
+    // skipSurface (sunken reliefs): finishing leaves areas at the stock surface alone
+    // instead of tracing back and forth over uncut background
+    zFloor: zMin, firstTop: layered || j.skipSurface ? topZ : Infinity,
     // finishing after roughing: leftover stock (allowance + stair steps) sits above the
     // final surface, so hops lift that much higher
     linkExtra: rough ? 0 : (op.roughAllowance || 0),

@@ -84,7 +84,7 @@ const num = (id) => parseFloat($(id).value);
 
 // ------------------------------------------------------------------ settings persistence
 const PERSIST = [
-  'widthMm', 'res', 'aiModel', 'aiQuality', 'depthMm', 'compress', 'cliffs', 'invert', 'background', 'gamma', 'smoothMm', 'sharpen',
+  'widthMm', 'res', 'aiModel', 'aiQuality', 'depthMm', 'compress', 'cliffs', 'reliefType', 'edgeMm', 'edgeShape', 'borderFadeMm', 'invert', 'background', 'gamma', 'smoothMm', 'sharpen',
   'photoDetail', 'frameMm', 'useAlpha', 'stlBase', 'material', 'origin', 'topOffset', 'safeZ',
   'edges', 'roughOn', 'roughTool', 'roughStepPct', 'roughStepdown', 'roughAllow', 'roughFeed',
   'roughPlunge', 'roughRpm', 'finishOn', 'finishTool', 'finishStep', 'finishDir', 'finishStepdown',
@@ -369,8 +369,23 @@ function reliefOptions() {
     frameMm: num('frameMm'),
     compress: num('compress'),
     cliffs: num('cliffs'),
+    reliefType: $('reliefType').value,
+    edgeMm: num('edgeMm'),
+    edgeShape: $('edgeShape').value,
+    borderFadeMm: num('borderFadeMm'),
     srcKey: `${state.imageId}|${state.depthId}|${state.source}`,
   };
+}
+
+// Roll-off and sunken mode need a flat background to work against; say so when there is none.
+function showEdgeNote(opt, info) {
+  const wants = opt.edgeMm > 0 || opt.reliefType === 'sunken';
+  const none = wants && info?.floorShare != null && info.floorShare < 0.03;
+  const all = wants && info?.floorShare > 0.995;
+  $('edgeNote').hidden = !(none || all);
+  $('edgeNote').textContent = none
+    ? 'No flat background found, so there is no outline to work on. Raise Background cutoff until the background is flat.'
+    : 'Everything counts as background. Lower Background cutoff.';
 }
 
 async function buildRelief(frame) {
@@ -395,6 +410,7 @@ async function buildRelief(frame) {
     }
     const r = await call('relief', payload, transfer);
     state.relief = { H: r.H, nx: r.nx, ny: r.ny, res: r.res, depth: payload.opt.depthMm };
+    showEdgeNote(payload.opt, r.info);
     invalidateToolpaths();
     invalidatePrint();
     $('buildPrint').disabled = false;
@@ -1039,8 +1055,18 @@ async function init() {
     bindRange('depthMm', ' mm', 1), bindRange('background', '', 2), bindRange('gamma', '', 2),
     bindRange('smoothMm', ' mm', 2), bindRange('sharpen', '', 2), bindRange('photoDetail', '', 2),
     bindRange('frameMm', ' mm', 1), bindRange('compress', '', 2), bindRange('cliffs', '', 2),
+    bindRange('edgeMm', ' mm', 1), bindRange('borderFadeMm', ' mm', 1),
   ];
   shows.forEach((s) => s());
+  $('edgeShape').addEventListener('change', () => { scheduleRelief(); saveSettings(); });
+  $('reliefType').addEventListener('change', () => {
+    // without a roll-off, a subject at full height would sit flush and vanish
+    if ($('reliefType').value === 'sunken' && !(num('edgeMm') > 0)) {
+      $('edgeMm').value = 2;
+      $('edgeMm').dispatchEvent(new Event('input'));
+    }
+    scheduleRelief(); saveSettings();
+  });
   for (const id of ['invert', 'useAlpha']) $(id).addEventListener('change', () => { scheduleRelief(); saveSettings(); });
   $('widthMm').addEventListener('change', () => { syncSize('widthMm'); scheduleRelief(true); saveSettings(); });
   $('heightMm').addEventListener('change', () => { syncSize('heightMm'); scheduleRelief(true); saveSettings(); });
